@@ -67,6 +67,7 @@ SCHEMA_T = [
  "CREATE TABLE IF NOT EXISTS plans (id {pk}, user_id INTEGER, subject TEXT, day TEXT, start_time TEXT, minutes INTEGER, done INTEGER DEFAULT 0)",
  "CREATE TABLE IF NOT EXISTS rounds (id {pk}, user_id INTEGER, lesson_id INTEGER, question TEXT, expected TEXT, tries INTEGER DEFAULT 0, created_at TEXT)",
  "CREATE TABLE IF NOT EXISTS learned (id {pk}, qkey TEXT UNIQUE, answer TEXT)",
+ "CREATE TABLE IF NOT EXISTS checks (id {pk}, user_id INTEGER, correct INTEGER, created_at TEXT)",
 ]
 
 def statements(pk):
@@ -337,6 +338,26 @@ def progress(uid):
     done = sql("SELECT COUNT(*) AS c FROM lessons WHERE user_id = ? AND status = 'done'", (uid,), one=True)["c"]
     return int(done or 0), int(total or 0)
 
+def mode_stats(uid):
+    row = sql("SELECT SUM(CASE WHEN correct = 1 THEN 1 ELSE 0 END) AS ok, "
+              "SUM(CASE WHEN correct = 0 THEN 1 ELSE 0 END) AS bad FROM checks WHERE user_id = ?",
+              (uid,), one=True) or {}
+    ok = int(row.get("ok") or 0); bad = int(row.get("bad") or 0)
+    days = [r["d"] for r in sql("SELECT DISTINCT substr(created_at, 1, 10) AS d FROM checks "
+                                "WHERE user_id = ? ORDER BY d DESC", (uid,))]
+    streak = 0
+    d = date.today()
+    if days and days[0] != d.isoformat():
+        d = d - timedelta(days=1)
+    for x in days:
+        if x == d.isoformat():
+            streak += 1
+            d = d - timedelta(days=1)
+        elif x < d.isoformat():
+            break
+    return {"ok": ok, "bad": bad, "streak": streak, "total": ok + bad,
+            "pct": int(ok * 100 / (ok + bad)) if (ok + bad) else 0}
+
 def latest_context(uid):
     m = sql("SELECT summary FROM materials WHERE user_id = ? ORDER BY id DESC", (uid,), one=True)
     return (m or {}).get("summary") or ""
@@ -536,7 +557,7 @@ def study_mode():
             pass
     lessons = sql("SELECT l.id, l.title, s.name AS subject FROM lessons l JOIN subjects s ON s.id = l.subject_id "
                   "WHERE l.user_id = ? ORDER BY s.id, l.id", (u["id"],))
-    return mode_page(u, lessons, rnd, result)
+    return mode_page(u, lessons, rnd, result, mode_stats(u["id"]))
 
 @app.route("/study-mode/start", methods=["POST"])
 @login_required
@@ -565,12 +586,27 @@ def mode_answer():
     l = sql("SELECT l.title, s.name AS subject FROM lessons l JOIN subjects s ON s.id = l.subject_id WHERE l.id = ?", (rnd["lesson_id"],), one=True)
     res = grade_answer(rnd["question"], rnd["expected"], answer, l["subject"] if l else "")
     sql("UPDATE rounds SET tries = tries + 1 WHERE id = ?", (rid,), write=True)
+    sql("INSERT INTO checks (user_id, correct, created_at) VALUES (?,?,?)",
+        (u["id"], 1 if res["correct"] else 0, now()), write=True)
     if res["correct"]:
         sql("UPDATE lessons SET status = 'done', updated_at = ? WHERE id = ? AND user_id = ?", (now(), rnd["lesson_id"], u["id"]), write=True)
     rnd = sql("SELECT * FROM rounds WHERE id = ?", (rid,), one=True)
     lessons = sql("SELECT l.id, l.title, s.name AS subject FROM lessons l JOIN subjects s ON s.id = l.subject_id "
                   "WHERE l.user_id = ? ORDER BY s.id, l.id", (u["id"],))
-    return mode_page(u, lessons, rnd, {"answer": answer, "res": res, "lesson": l})
+    return mode_page(u, lessons, rnd, {"answer": answer, "res": res, "lesson": l}, mode_stats(u["id"]))
+
+@app.route("/certificate/<int:sid>")
+@login_required
+def certificate(sid):
+    u = current_user()
+    s = sql("SELECT * FROM subjects WHERE id = ? AND user_id = ?", (sid, u["id"]), one=True)
+    if not s:
+        abort(404)
+    ls = sql("SELECT status FROM lessons WHERE subject_id = ?", (sid,))
+    done = sum(1 for l in ls if l["status"] == "done")
+    total = len(ls)
+    pct = int(done * 100 / total) if total else 0
+    return certificate_page(u, s["name"], done, total, pct)
 
 # ---------------- routes: plan ----------------
 @app.route("/plan")
@@ -610,6 +646,10 @@ def plan_del(pid):
     sql("DELETE FROM plans WHERE id = ? AND user_id = ?", (pid, u["id"]), write=True)
     return redirect("/plan")
 
+@app.route("/about")
+def about():
+    return about_page()
+
 # ---------------- routes: profile ----------------
 @app.route("/profile")
 @login_required
@@ -638,6 +678,117 @@ def del_cert(cid):
     u = current_user()
     sql("DELETE FROM certs WHERE id = ? AND user_id = ?", (cid, u["id"]), write=True)
     return redirect("/profile")
+
+
+def about_page():
+    body = """
+<div class='hero'><h1>عن المشروع</h1>
+<p class='muted'>دراسة AI — مساعد مذاكرة بالذكاء الاصطناعي، مشروع مدرسي.</p></div>
+
+<div class='card'><h3>الفكرة</h3>
+<p>الطالب بيدخل الموقع، بيلاقي كل حاجة تخص مذاكرته في مكان واحد: مواده ودروسه وتقدمه، والملفات
+اللي بيذاكر منها. اللي بيميّز الموقع إنه مش بس بيعرض المحتوى، لكنه <b>بيحوّل الملف الدراسي</b>
+(PDF أو Word أو Excel) لمواد مذاكرة جاهزة: فلاش كاردز وكويز وتلخيص، و<b>بيسأل الطالب</b>
+ويصحح إجابته ويشرحله لو غلط.</p></div>
+
+<div class='card'><h3>إيه اللي بيعمله</h3>
+<div class='feat'><span class='ic'>🔐</span><div><b>حساب شخصي</b><div class='muted'>تسجيل حساب وتسجيل دخول، كلمة السر محفوظة مشفّرة (PBKDF2-SHA256) مش نص عادي.</div></div></div>
+<div class='feat'><span class='ic'>📚</span><div><b>صفحة المذاكرة</b><div class='muted'>المواد والدروس، تعليم الدرس اللي خلص، نسبة إنجاز لكل مادة، ورسم بياني بيوضح الفرق بين المواد.</div></div></div>
+<div class='feat'><span class='ic'>📦</span><div><b>الصندوق</b><div class='muted'>ترفع ملف، الموقع يستخرج النص منه، والذكاء الاصطناعي يرجّع فلاش كاردز وكويز وتلخيص بالعربي.</div></div></div>
+<div class='feat'><span class='ic'>🧠</span><div><b>وضع المذاكرة</b><div class='muted'>تختار الدرس، الـ AI يسألك سؤال منه. صح؟ يقولك كمّل والدرس يتسجل خلص. غلط؟ يشرحلك الجزء ده تاني. وفيه سجل إجاباتك وأيام متتالية.</div></div></div>
+<div class='feat'><span class='ic'>🏅</span><div><b>شهادة إنجاز</b><div class='muted'>شهادة بتتولد من تقدمك الحقيقي (الاسم، المادة، النسبة، التاريخ) وتتحمّل كصورة PNG.</div></div></div>
+<div class='feat'><span class='ic'>🗓️</span><div><b>تنظيم الوقت</b><div class='muted'>جلسات مذاكرة باليوم والساعة والمدة، وتعلّم عليها لما تخلص.</div></div></div>
+</div>
+
+<div class='card'><h3>التقنيات المستخدمة</h3>
+<ul>
+<li><b>الواجهة (Front end):</b> HTML وCSS وJavaScript مكتوبين من الصفر بدون أي framework، تصميم عربي RTL متوافق مع الموبايل (mobile-first)، والتفاعل لحظي بالـ JavaScript: قلب الفلاش كاردز، تصحيح الكويز فورًا، شاشة تحميل أثناء تحليل الملف، وشهادة بتترسم على Canvas وتتحمّل كصورة.</li>
+<li><b>الخادم (Back end):</b> Python مع Flask، وبيشتغل في الإنتاج على Gunicorn.</li>
+<li><b>قاعدة البيانات:</b> PostgreSQL. الجداول: users, subjects, lessons, materials, certs, plans, rounds, checks.</li>
+<li><b>الذكاء الاصطناعي:</b> Google Gemini API، مع Groq كخطة بديلة، ومُلخّص محلي (استخراجي) لو الاتنين مش متاحين.</li>
+<li><b>استخراج النص من الملفات:</b> مكتبات pypdf وpython-docx وopenpyxl.</li>
+<li><b>النشر:</b> الكود على GitHub، والنشر التلقائي على Render عند كل تحديث.</li>
+</ul></div>
+
+<div class='card'><h3>الذكاء الاصطناعي شغال إزاي؟</h3>
+<p>الموقع بيستخدم الـ AI في ثلاث مهام، وكل مهمة ليها طلب (prompt) محدد وبيرجّع <b>JSON</b>
+منظّم بدل كلام حر، عشان الكود يقدر يعرضه صح:</p>
+<ol>
+<li><b>تحليل الملف:</b> بعد استخراج النص، الـ AI بياخده ويطلّع منه: تلخيص، نقاط مهمة، فلاش كاردز (سؤال/إجابة)، وكويز (سؤال + 4 اختيارات + الإجابة الصح + سبب).</li>
+<li><b>توليد السؤال:</b> وضع المذاكرة يبعت اسم المادة والدرس، والـ AI يرجّع سؤال واحد وإجابة نموذجية وتلميح.</li>
+<li><b>تصحيح الإجابة:</b> يبعت السؤال والإجابة النموذجية وإجابة الطالب، ويرجّع: صح/غلط + تعليق + إعادة شرح للجزء الغلط.</li>
+</ol>
+<p>ولو الـ AI مش متاح (مشكلة شبكة أو حد الاستخدام)، الموقع ما بيقفش: بيرجع لملخص استخراجي من نص
+الملف نفسه، وبيوضح للطالب إن المحتوى ده اتعمل محليًا.</p></div>
+
+<div class='card'><h3>المشروع اتبنى إزاي؟</h3>
+<p>الكود كله مكتوب في ملف واحد منظم (app.py) فيه: طبقة قاعدة بيانات صغيرة بتشتغل على PostgreSQL
+ومحليًا على SQLite، ونظام جلسات وكلمات سر مشفّرة، وواجهات REST بسيطة، وقوالب HTML متولدة من
+دوال Python. المشروع منشور على استضافة مجانية، وقاعدة البيانات على نفس الاستضافة.</p></div>
+
+<div class='card'><h3>حدود المشروع (بصراحة)</h3>
+<ul>
+<li>النسخة المجانية من الاستضافة بتنام بعد فترة خمول، فأول فتح ممكن ياخد من 30 لـ 60 ثانية.</li>
+<li>جودة أسئلة الكويز والفلاش كاردز بتعتمد على جودة النص المستخرج من الملف؛ الملفات المصوّرة (سكانر) مش بتطلع نص.</li>
+<li>تنظيم الوقت يدوي، الموقع ما بيولّدش خطة مذاكرة لوحده.</li>
+</ul></div>
+
+<div class='card'><a class='btn wide' href='/home'>ابدأ المذاكرة</a></div>
+"""
+    return base("عن المشروع", body, "about", logged=False)
+
+CERT_JS = """
+(function(){
+  var d=document.getElementById('certdata'); var cv=document.getElementById('cert');
+  if(!d||!cv) return;
+  var ctx=cv.getContext('2d'), W=cv.width, H=cv.height;
+  function draw(){
+    var g=ctx.createLinearGradient(0,0,W,H);
+    g.addColorStop(0,'#052a1b'); g.addColorStop(1,'#0b4a32');
+    ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+    ctx.strokeStyle='#34d399'; ctx.lineWidth=12; ctx.strokeRect(28,28,W-56,H-56);
+    ctx.strokeStyle='rgba(52,211,153,.4)'; ctx.lineWidth=2; ctx.strokeRect(54,54,W-108,H-108);
+    ctx.direction='rtl'; ctx.textAlign='center';
+    ctx.fillStyle='#a7f3d0'; ctx.font='bold 32px Cairo, sans-serif';
+    ctx.fillText('دراسة AI  ·  مشروع مدرسي', W/2, 140);
+    ctx.fillStyle='#eafff6'; ctx.font='bold 76px Cairo, sans-serif';
+    ctx.fillText('شهادة إنجاز', W/2, 250);
+    ctx.fillStyle='#8fbfa9'; ctx.font='30px Cairo, sans-serif';
+    ctx.fillText('تشهد منصة دراسة AI بأن الطالب', W/2, 330);
+    ctx.fillStyle='#34d399'; ctx.font='bold 64px Cairo, sans-serif';
+    ctx.fillText(d.dataset.name, W/2, 425);
+    ctx.fillStyle='#eafff6'; ctx.font='34px Cairo, sans-serif';
+    ctx.fillText('أتمّ ' + d.dataset.pct + '% من مادة ' + d.dataset.subject, W/2, 510);
+    ctx.fillStyle='#8fbfa9'; ctx.font='26px Cairo, sans-serif';
+    ctx.fillText('عدد الدروس المكتملة: ' + d.dataset.done + ' من ' + d.dataset.total, W/2, 565);
+    ctx.fillText('التاريخ: ' + d.dataset.date, W/2, 610);
+    ctx.strokeStyle='rgba(167,243,208,.5)'; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(W/2-180,690); ctx.lineTo(W/2+180,690); ctx.stroke();
+    ctx.fillStyle='#8fbfa9'; ctx.font='22px Cairo, sans-serif';
+    ctx.fillText('دراسة AI — منصة مذاكرة بالذكاء الاصطناعي', W/2, 735);
+    var dl=document.getElementById('dl');
+    if(dl) dl.href=cv.toDataURL('image/png');
+  }
+  if(document.fonts && document.fonts.ready){ document.fonts.ready.then(draw); } else { draw(); }
+})();
+"""
+
+def certificate_page(u, subject, done, total, pct):
+    today = date.today().isoformat()
+    data = ("<div id='certdata' data-name='" + esc(u["username"]) + "' data-subject='" + esc(subject) +
+            "' data-pct='" + str(pct) + "' data-done='" + str(done) + "' data-total='" + str(total) +
+            "' data-date='" + today + "' style='display:none'></div>")
+    body = ("<div class='hero'><h1>شهادة إنجاز 🏅</h1>"
+            "<p class='muted'>اتولدت من تقدمك الحقيقي في المادة دي.</p></div>"
+            "<div class='card'><canvas id='cert' width='1200' height='850' "
+            "style='width:100%;height:auto;border-radius:14px;display:block'></canvas>"
+            + data +
+            "<div style='height:12px'></div>"
+            "<a id='dl' class='btn wide' download='study-ai-certificate.png'>⬇️ حمّل الشهادة كصورة PNG</a>"
+            "<div style='height:8px'></div>"
+            "<a class='btn ghost wide' href='/study'>رجوع للمذاكرة</a></div>"
+            "<script>" + CERT_JS + "</script>")
+    return base("شهادة", body, "study")
 
 # ---------------- api ----------------
 @app.route("/api/health")
@@ -813,7 +964,10 @@ def base(title, body, active="", logged=True):
             "<a href='%s' class='%s'><span class='ic'>%s</span>%s</a>" % (h, "active" if k == active else "", ic, n)
             for k, h, n, ic in NAV) + "</div></nav>"
     head = ("<header class='top'><div class='wrap'><div class='brand'><span class='logo'>🌿</span>"
-            "<span>دراسة AI</span></div>" + ("<a class='btn ghost sm' href='/logout'>خروج</a>" if logged else "") +
+            "<span>دراسة AI</span></div>" + ("<div style='display:flex;gap:6px'>"
+            "<a class='btn ghost sm' href='/about'>عن المشروع</a>"
+            "<a class='btn ghost sm' href='/logout'>خروج</a></div>" if logged
+            else "<a class='btn ghost sm' href='/about'>عن المشروع</a>") +
             "</div></header>")
     return ("<!doctype html><html lang='ar' dir='rtl'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1'>"
@@ -900,6 +1054,17 @@ def home_page(u, done, total, pct, subs, mats, nextl):
 
 def study_page(u, data, done, total):
     pct = int(done * 100 / total) if total else 0
+    rows_n = max(1, len(data))
+    bar_h = 34
+    chart = "<svg viewBox='0 0 340 " + str(rows_n * bar_h + 10) + "' width='100%' height='auto' role='img'>"
+    for i, d in enumerate(data):
+        y = i * bar_h + 6
+        w = int(200 * d["pct"] / 100)
+        chart += ("<text x='338' y='" + str(y + 16) + "' text-anchor='end' font-size='13' fill='#d1fae5'>" + esc(d["s"]["name"])[:14] + "</text>"
+                  "<rect x='18' y='" + str(y + 4) + "' width='200' height='14' rx='7' fill='#06251a' stroke='#1b5438'/>"
+                  "<rect x='" + str(18) + "' y='" + str(y + 4) + "' width='" + str(w) + "' height='14' rx='7' fill='#34d399'/>"
+                  "<text x='" + str(224) + "' y='" + str(y + 16) + "' font-size='12' fill='#8fbfa9'>" + str(d["pct"]) + "%</text>")
+    chart += "</svg>"
     blocks = ""
     for d in data:
         s = d["s"]
@@ -919,13 +1084,16 @@ def study_page(u, data, done, total):
                    "<input type='hidden' name='subject_id' value='" + str(s["id"]) + "'>"
                    "<input name='title' placeholder='اسم درس جديد' required>"
                    "<button class='btn sm'>+ ضيف درس</button></form>"
-                   "<form method='post' action='/study/subject/" + str(s["id"]) + "/delete' style='margin-top:6px'>"
-                   "<button class='btn ghost sm'>حذف المادة</button></form></div>")
+                   "<div style='display:flex;gap:8px;margin-top:6px'>"
+                   "<a class='btn sm' href='/certificate/" + str(s["id"]) + "'>🏅 شهادة</a>"
+                   "<form method='post' action='/study/subject/" + str(s["id"]) + "/delete' style='margin:0'>"
+                   "<button class='btn ghost sm'>حذف المادة</button></form></div></div>")
     body = f"""
 <div class='hero'><h1>صفحة المذاكرة</h1>
 <p class='muted'>ذاكرت {done} درس من {total} · {pct}% خلصت</p></div>
 <div class='card'><div class='bar'><i style='width:{pct}%'></i></div>
 <a class='btn ghost sm' href='/plan'>🗓️ نظّم وقت مذاكرتك</a></div>
+<div class='card'><h3>نسبة الإنجاز في كل مادة</h3>{chart}</div>
 {blocks}
 <div class='card'><h3>ضيف مادة</h3>
 <form method='post' action='/study/subject'><input name='name' placeholder='اسم المادة' required>
@@ -954,6 +1122,8 @@ def box_page(u, mats, err):
     return base("الصندوق", body, "box")
 
 def material_page(u, m, cards, quiz):
+    init = ("<script>document.addEventListener('DOMContentLoaded',function(){"
+            "gradeQuiz(document.getElementById('quiz'));});</script>")
     fc = "".join("<div class='fc' onclick='flip(this)'><div class='in'>"
                  "<div class='f'>%s</div><div class='b'>%s</div></div></div>" % (esc(c.get("front", "")), esc(c.get("back", "")))
                  for c in cards)
@@ -974,11 +1144,18 @@ def material_page(u, m, cards, quiz):
   <div id='scorebox' style='display:none' class='ok'>خلصت الكويز 🎉 شوف النتيجة فوق.</div>
 </div>
 <div class='card'><a class='btn ghost wide' href='/box'>رجوع للصندوق</a></div>
-<script>document.addEventListener('DOMContentLoaded',function(){gradeQuiz(document.getElementById('quiz'));});</script>
+{init}
 """
     return base("مادة", body, "box")
 
-def mode_page(u, lessons, rnd, result):
+def mode_page(u, lessons, rnd, result, stats=None):
+    st = stats or {"ok": 0, "bad": 0, "streak": 0, "total": 0, "pct": 0}
+    stats_block = ("<div class='card'><h3>سجلك في وضع المذاكرة</h3><div class='grid'>"
+                   "<div class='stat'><b>" + str(st["ok"]) + "</b><span class='muted'>إجابات صح</span></div>"
+                   "<div class='stat'><b>" + str(st["bad"]) + "</b><span class='muted'>إجابات غلط</span></div>"
+                   "<div class='stat'><b>" + str(st["streak"]) + " 🔥</b><span class='muted'>أيام متتالية</span></div>"
+                   "<div class='stat'><b>" + str(st["pct"]) + "%</b><span class='muted'>نسبة الإجابة الصح</span></div>"
+                   "</div></div>")
     opts = "".join("<option value='%d'>%s — %s</option>" % (l["id"], esc(l["subject"]), esc(l["title"])) for l in lessons)
     stage = ""
     if rnd:
@@ -1002,6 +1179,7 @@ def mode_page(u, lessons, rnd, result):
     body = f"""
 <div class='hero'><h1>وضع المذاكرة 🧠</h1>
 <p class='muted'>قول وصلت لفين، والـ AI يسألك ويتابع معاك.</p></div>
+{stats_block}
 <div class='card'><h3>اختار الدرس اللي خلصته</h3>
 <form method='post' action='/study-mode/start' onsubmit="showLoad('بيجهّز سؤال...')">
   <select name='lesson_id' required><option value=''>— اختار درس —</option>{opts}</select>
