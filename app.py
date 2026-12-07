@@ -974,7 +974,7 @@ def material_page(u, m, cards, quiz):
   <div id='scorebox' style='display:none' class='ok'>خلصت الكويز 🎉 شوف النتيجة فوق.</div>
 </div>
 <div class='card'><a class='btn ghost wide' href='/box'>رجوع للصندوق</a></div>
-<script>gradeQuiz(document.getElementById('quiz'));</script>
+<script>document.addEventListener('DOMContentLoaded',function(){gradeQuiz(document.getElementById('quiz'));});</script>
 """
     return base("مادة", body, "box")
 
