@@ -1145,7 +1145,7 @@ CERT_JS = """
     ctx.fillText(d.dataset.name, W/2, 425);
     ctx.fillStyle='#eafff6'; ctx.font='34px Cairo, sans-serif';
     ctx.fillText('التقدم في مادة ' + d.dataset.subject + ': ' + d.dataset.pct + '%', W/2, 495);
-    ctx.fillStyle='#8fbfa9'; ctx.font='26px Cairo, sans-serif';
+    ctx.fillStyle='#c8f3e0'; ctx.font='32px Cairo, sans-serif';
     ctx.fillText('الدروس اللي خلّصها: ' + d.dataset.done + ' من ' + d.dataset.total, W/2, 548);
     ctx.fillText('التقدم الكلي على المنصة: ' + d.dataset.alldone + ' من ' + d.dataset.alltotal + ' درس', W/2, 596);
     ctx.fillText('التاريخ: ' + d.dataset.date, W/2, 646);
@@ -1171,6 +1171,8 @@ def certificate_page(u, subject, done, total, pct, done_all=0, total_all=0):
             "<div class='card'><canvas id='cert' width='1200' height='850' "
             "style='width:100%;height:auto;border-radius:14px;display:block'></canvas>"
             + data +
+            "<p class='muted' style='text-align:center;margin:12px 0 0;line-height:1.7'>مادة " + esc(subject) + " · " + str(pct) + "% · " + str(done) + " من " + str(total) + " دروس"
+            " · التقدم الكلي " + str(done_all) + " من " + str(total_all) + "</p>"
             "<div style='height:12px'></div>"
             "<a id='dl' class='btn wide' download='study-ai-certificate.png'>⬇️ حمّل الشهادة كصورة PNG</a>"
             "<div style='height:8px'></div>"
