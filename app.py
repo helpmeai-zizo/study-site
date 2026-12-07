@@ -28,7 +28,15 @@ def raw_conn():
 
 def db():
     if "db" not in g:
-        g.db = raw_conn()
+        try:
+            g.db = raw_conn()
+        except Exception as e:
+            print("db connect failed, falling back to sqlite:", e)
+            g.db = sqlite3.connect("/tmp/study-fallback.db", timeout=15)
+            g.db.row_factory = sqlite3.Row
+            for stmt in SCHEMA:
+                g.db.execute(stmt)
+            g.db.commit()
     return g.db
 
 @app.teardown_appcontext
