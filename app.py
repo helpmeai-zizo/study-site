@@ -547,7 +547,7 @@ def mode_start():
             "WHERE l.id = ? AND l.user_id = ?", (lid, u["id"]), one=True)
     if not l:
         return redirect("/study-mode")
-    q = ask_question(l["title"], l["subject"], latest_context(u["id"]))
+    q = ask_question(l["title"], l["subject"], "")
     sql("INSERT INTO rounds (user_id, lesson_id, question, expected, tries, created_at) VALUES (?,?,?,?,0,?)",
         (u["id"], lid, q["question"], q["expected"] + ("\n" + q["hint"] if q["hint"] else ""), now()), write=True)
     rid = sql("SELECT id FROM rounds WHERE user_id = ? ORDER BY id DESC", (u["id"],), one=True)["id"]
