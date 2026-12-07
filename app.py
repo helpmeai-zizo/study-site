@@ -1913,7 +1913,6 @@ def profile_page(u, certs, done, total, nmats):
     <input name='full_name' placeholder='اكتب اسمك الكامل زي ما تحب يطلع على الشهادة' value='{esc(u.get("full_name") or "")}' maxlength='80'>
     <button class='btn sm'>حفظ الاسم</button>
   </form>
-  <div class='row'><span class='muted'>اسم المستخدم</span><b>{esc(u['username'])}</b></div>
   {emailrow}
   <form method='post' action='/profile/account' style='margin:8px 0 14px'>
     <label>اسم المستخدم</label>
