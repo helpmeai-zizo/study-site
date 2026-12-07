@@ -19,7 +19,8 @@ def raw_conn():
     if PG:
         import psycopg2
         from psycopg2.extras import RealDictCursor
-        return psycopg2.connect(DB_URL, connect_timeout=10, cursor_factory=RealDictCursor)
+        return psycopg2.connect(DB_URL, connect_timeout=10, cursor_factory=RealDictCursor,
+                                options="-c search_path=study,public")
     path = os.environ.get("SQLITE_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "study.db")
     c = sqlite3.connect(path, timeout=15)
     c.row_factory = sqlite3.Row
@@ -61,6 +62,8 @@ SCHEMA = [
 ]
 
 def init_db():
+    if PG:
+        sql("CREATE SCHEMA IF NOT EXISTS study", write=True)
     for stmt in SCHEMA:
         sql(stmt, write=True)
 
