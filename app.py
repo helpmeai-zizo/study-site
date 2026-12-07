@@ -103,7 +103,7 @@ def add_cols():
         print("column check failed:", e)
         have = set()
     for tbl, col, typ in [("materials", "added_subject", "TEXT"), ("materials", "added_lessons", "TEXT"),
-                          ("materials", "status", "TEXT")]:
+                          ("materials", "status", "TEXT"), ("materials", "note", "TEXT")]:
         if col in have:
             continue
         try:
@@ -224,13 +224,105 @@ def parse_json(txt):
             return None
     return None
 
+# ---------------- vision OCR for scanned PDFs ----------------
+VISION_MAX_PAGES = 24
+VISION_BATCH = 3
+
+def _gemini_vision(prompt, images, timeout=90):
+    """Send images to Gemini and return the text. None if no model answers."""
+    if not GEMINI_KEY or not images:
+        return None
+    for model in GEMINI_MODELS:
+        parts = [{"text": prompt}]
+        for b64 in images:
+            parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
+        body = {"contents": [{"role": "user", "parts": parts}],
+                "generationConfig": {"temperature": 0.1, "maxOutputTokens": 4096}}
+        try:
+            data = _post_json("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s"
+                              % (model, GEMINI_KEY), body, {"Content-Type": "application/json"}, timeout)
+            txt = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"])
+            if txt.strip():
+                return txt
+        except Exception as e:
+            print("vision failed on", model, e)
+            continue
+    return None
+
+def _render_pdf_pages(blob, idxs, dpi=120, max_w=1400):
+    """Render PDF pages to base64 JPEGs."""
+    import pymupdf, base64
+    doc = pymupdf.open(stream=blob, filetype="pdf")
+    out = []
+    try:
+        for i in idxs:
+            if i < 0 or i >= doc.page_count:
+                out.append(None)
+                continue
+            pix = doc[i].get_pixmap(dpi=dpi)
+            if pix.width > max_w:
+                pix = doc[i].get_pixmap(dpi=max(60, int(dpi * max_w / pix.width)))
+            out.append(base64.b64encode(pix.tobytes("jpeg", jpg_quality=80)).decode())
+    finally:
+        doc.close()
+    return out
+
+VISION_PROMPT = (
+    "استخرج كل النص المكتوب في الصور دي. دي صفحات كتاب أو ملزمة مصوّرة.\n"
+    "اكتب نص كل صفحة لوحدها بالظبط بين علامتين بالشكل ده:\n"
+    "<<<صفحة 1>>>\nالنص...\n<<<صفحة 2>>>\nالنص...\n"
+    "اكتب النص زي ما هو بالعربي، من غير أي تعليق أو وصف للصورة أو مقدمات.\n"
+    "لو فيه جدول اكتب صفوفه، ولو فيه رسم توضيحي اكتب اللي مكتوب جواه.\n"
+    "مهم: انسخ كل كلام الصفحة، مش تلخيص."
+)
+
+def vision_pdf_text(blob, page_idxs, notes):
+    """OCR the given pages with a vision model. Returns {page_index: text}."""
+    got = {}
+    todo = list(page_idxs)[:VISION_MAX_PAGES]
+    if len(page_idxs) > VISION_MAX_PAGES:
+        notes.append("الملف فيه %d صفحة محتاجة قراءة بالصور، وقرأت أول %d صفحة."
+                     % (len(page_idxs), VISION_MAX_PAGES))
+    for k in range(0, len(todo), VISION_BATCH):
+        chunk = todo[k:k + VISION_BATCH]
+        imgs = _render_pdf_pages(blob, chunk)
+        imgs = [x for x in imgs if x]
+        if not imgs:
+            continue
+        prompt = VISION_PROMPT.replace("<<<صفحة 1>>>", "<<<صفحة 1>>>", 1)
+        txt = _gemini_vision(prompt, imgs, timeout=110)
+        if not txt:
+            notes.append("الـ AI مش قادر يقرا الصفحات المصوّرة دلوقتي.")
+            break
+        parts = re.split(r"<<<\s*صفحة\s*\d+\s*>>>", txt)
+        parts = [x.strip() for x in parts if x and x.strip()]
+        for j, pi in enumerate(chunk):
+            if j < len(parts):
+                got[pi] = parts[j]
+        if not parts and chunk:
+            got[chunk[0]] = txt.strip()
+    return got
+
 # ---------------- file text ----------------
-def extract_text(filename, blob):
+def extract_text(filename, blob, notes=None):
+    notes = notes if notes is not None else []
     low = (filename or "").lower()
     if low.endswith(".pdf"):
         from pypdf import PdfReader
         r = PdfReader(io.BytesIO(blob))
-        return "\n".join((p.extract_text() or "") for p in r.pages), len(r.pages)
+        texts = [(p.extract_text() or "") for p in r.pages]
+        n = len(texts)
+        blank = [i for i, t in enumerate(texts) if len(t.strip()) < 40]
+        if blank:
+            try:
+                ocr = vision_pdf_text(blob, blank, notes)
+                for i, t in ocr.items():
+                    if t and len(t.strip()) > len(texts[i].strip()):
+                        texts[i] = t
+            except Exception as e:
+                print("vision ocr failed:", e)
+                notes.append("حصلت مشكلة وأنا بقرا الصفحات المصوّرة.")
+        return "\n".join(texts), n
     if low.endswith(".docx"):
         import docx
         d = docx.Document(io.BytesIO(blob))
@@ -577,10 +669,13 @@ def process_material(uid, mid, path, filename):
         try:
             with open(path, "rb") as fh:
                 blob = fh.read()
-            text, pages = extract_text(filename, blob)
+            notes = []
+            text, pages = extract_text(filename, blob, notes)
             text = clean(text)
+            note = " ".join([n for n in notes if n])[:400]
             if len(text) < 60:
-                sql("UPDATE materials SET status = 'error' WHERE id = ?", (mid,), write=True)
+                sql("UPDATE materials SET status = 'error', note = ? WHERE id = ?",
+                    (note or "مش قادر أطلع نص من الملف ده. لو الملف صور، جرّب صوّر الصفحات أوضح.", mid), write=True)
                 return
             data, engine = make_material(text, filename)
             added_subject, added_lessons = "", "[]"
@@ -593,9 +688,9 @@ def process_material(uid, mid, path, filename):
             except Exception as e:
                 print("topics failed:", e)
             sql("UPDATE materials SET pages = ?, summary = ?, cards = ?, quiz = ?, engine = ?, "
-                "added_subject = ?, added_lessons = ?, status = 'ready' WHERE id = ?",
+                "added_subject = ?, added_lessons = ?, note = ?, status = 'ready' WHERE id = ?",
                 (pages, data.get("summary", ""), json.dumps(data.get("cards", []), ensure_ascii=False),
-                 json.dumps(data.get("quiz", []), ensure_ascii=False), engine, added_subject, added_lessons, mid), write=True)
+                 json.dumps(data.get("quiz", []), ensure_ascii=False), engine, added_subject, added_lessons, note, mid), write=True)
         except Exception as e:
             print("process failed:", e)
             try:
@@ -1038,7 +1133,7 @@ def too_big(e):
 
 @app.route("/api/health")
 def health():
-    out = {"ok": True, "db": False, "engine": "postgres" if PG else "sqlite", "ai": "none"}
+    out = {"ok": True, "db": False, "engine": "postgres" if PG else "sqlite", "ai": "none", "vision": VISION_MAX_PAGES}
     try:
         sql("SELECT 1 AS x", one=True)
         out["db"] = True
@@ -1528,10 +1623,14 @@ def material_page(u, m, cards, quiz):
         qs += ("<div class='qblock' data-answer='%d'><p class='q'>%d) %s</p>%s"
                "<div class='why' style='display:none' class='muted'>💡 %s</div></div>"
                % (q.get("answer", 0), i + 1, esc(q.get("q", "")), opts, esc(q.get("why", ""))))
+    nline = ""
+    if m.get("note"):
+        nline = "<div class='card'><h3>ملاحظة على الملف</h3><p class='muted'>" + esc(m["note"]) + "</p></div>"
     body = f"""
 <div class='hero'><h1>📄 {esc(m['filename'])}</h1>
 <p class='muted'>{'AI' if m['engine']=='ai' else 'مُلخّص محلي'} · {len(cards)} كارت · {len(quiz)} سؤال</p></div>
 {added}
+{nline}
 <div class='card'><h3>التلخيص</h3><p>{esc(m['summary'])}</p></div>
 <div class='card'><h3>فلاش كاردز ({len(cards)})</h3><p class='muted'>دوس على الكارت يقلب.</p>{fc}</div>
 <div class='card'><h3>كويز ({len(quiz)})</h3>
