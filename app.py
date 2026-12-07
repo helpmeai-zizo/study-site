@@ -1836,7 +1836,9 @@ def homework_page(u, rows):
                   + "<form method='post' action='/homework/" + str(r["id"]) + "/toggle' style='margin:0'>"
                   + "<button class='btn sm " + ("ghost" if r["done"] else "") + "'>" + ("رجعها" if r["done"] else "خلصتها") + "</button></form>"
                   + "<form method='post' action='/homework/" + str(r["id"]) + "/delete' style='margin:0'>"
-                  + "<button class='btn ghost sm'>حذف</button></form></div></div>") or "<p class='muted'>مفيش واجبات مسجلة. ضيف أول واحد.</p>"
+                  + "<button class='btn ghost sm'>حذف</button></form></div></div>")
+    if not items:
+        items = "<p class='muted'>مفيش واجبات مسجلة. ضيف أول واحد من تحت.</p>"
     body = ("<div class='hero'><h1>واجباتك 📝</h1><p class='muted'>كل اللي عليك تسلّمه، والتاريخ، والتذكير.</p></div>"
             "<div class='card'><h3>اللي جاي عليك</h3>" + items + "</div>"
             "<div class='card'><h3>ضيف واجب</h3><form method='post' action='/homework/add'>"
