@@ -5,6 +5,13 @@ import urllib.request
 from datetime import datetime, date, timedelta
 
 
+AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
+
+
+def ar_date(d):
+    return str(d.day) + " " + AR_MONTHS[d.month - 1] + " " + str(d.year)
+
+
 def ar_days(n):
     """Arabic day count that reads naturally: يوم / يومين / 3 أيام / 12 يوم."""
     if n == 1:
@@ -1137,9 +1144,9 @@ CERT_JS = """
     ctx.fillStyle='#34d399'; ctx.font='bold 64px Cairo, sans-serif';
     ctx.fillText(d.dataset.name, W/2, 425);
     ctx.fillStyle='#eafff6'; ctx.font='34px Cairo, sans-serif';
-    ctx.fillText('أتمّ ' + d.dataset.pct + '% من مادة ' + d.dataset.subject, W/2, 495);
+    ctx.fillText('التقدم في مادة ' + d.dataset.subject + ': ' + d.dataset.pct + '%', W/2, 495);
     ctx.fillStyle='#8fbfa9'; ctx.font='26px Cairo, sans-serif';
-    ctx.fillText('الدروس اللي خلّصها في المادة: ' + d.dataset.done + ' من ' + d.dataset.total, W/2, 548);
+    ctx.fillText('الدروس اللي خلّصها: ' + d.dataset.done + ' من ' + d.dataset.total, W/2, 548);
     ctx.fillText('التقدم الكلي على المنصة: ' + d.dataset.alldone + ' من ' + d.dataset.alltotal + ' درس', W/2, 596);
     ctx.fillText('التاريخ: ' + d.dataset.date, W/2, 646);
     ctx.strokeStyle='rgba(167,243,208,.5)'; ctx.lineWidth=1;
@@ -1154,7 +1161,7 @@ CERT_JS = """
 """
 
 def certificate_page(u, subject, done, total, pct, done_all=0, total_all=0):
-    today = cairo_today().isoformat()
+    today = ar_date(cairo_today())
     data = ("<div id='certdata' data-name='" + esc(u.get("full_name") or u["username"]) + "' data-subject='" + esc(subject) +
             "' data-pct='" + str(pct) + "' data-done='" + str(done) + "' data-total='" + str(total) +
             "' data-alldone='" + str(done_all) + "' data-alltotal='" + str(total_all) +
@@ -1297,6 +1304,10 @@ label{font-size:13.5px;color:var(--dim);font-weight:600;display:block;margin-top
 .row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 0;
   border-bottom:1px solid rgba(52,211,153,.10)}
 .row:last-child{border-bottom:0;padding-bottom:2px}
+.hwrow{padding:12px 0;border-bottom:1px solid var(--line)}
+.hwrow:last-child{border-bottom:0;padding-bottom:2px}
+.hwrow .hwtitle{line-height:1.6}
+.hwrow .hwmeta{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:9px}
 .row a{font-weight:700}
 .err{background:rgba(248,113,113,.10);border:1px solid rgba(248,113,113,.4);color:#fecaca;
   padding:13px 16px;border-radius:14px;margin:12px 0;font-size:14.5px}
@@ -1816,14 +1827,14 @@ def homework_page(u, rows):
                 cls, label = "soon", "بكرة"
             else:
                 cls, label = "soon", "بعد " + ar_days(diff)
-        items += ("<div class='row'><span style='" + ("text-decoration:line-through;opacity:.6" if r["done"] else "") + "'>"
+        items += ("<div class='hwrow'><div class='hwtitle' style='" + ("text-decoration:line-through;opacity:.6" if r["done"] else "") + "'>"
                   + esc(r["title"]) + (" <span class='muted'>· " + esc(r["subject"]) + "</span>" if r["subject"] else "")
-                  + "</span><span style='display:flex;gap:6px;align-items:center'>"
+                  + "</div><div class='hwmeta'>"
                   + ("<span class='due " + cls + "'>" + label + "</span>" if label else "")
                   + "<form method='post' action='/homework/" + str(r["id"]) + "/toggle' style='margin:0'>"
                   + "<button class='btn sm " + ("ghost" if r["done"] else "") + "'>" + ("رجعها" if r["done"] else "خلصتها") + "</button></form>"
                   + "<form method='post' action='/homework/" + str(r["id"]) + "/delete' style='margin:0'>"
-                  + "<button class='btn ghost sm'>حذف</button></form></span></div>") or "<p class='muted'>مفيش واجبات مسجلة. ضيف أول واحد.</p>"
+                  + "<button class='btn ghost sm'>حذف</button></form></div></div>") or "<p class='muted'>مفيش واجبات مسجلة. ضيف أول واحد.</p>"
     body = ("<div class='hero'><h1>واجباتك 📝</h1><p class='muted'>كل اللي عليك تسلّمه، والتاريخ، والتذكير.</p></div>"
             "<div class='card'><h3>اللي جاي عليك</h3>" + items + "</div>"
             "<div class='card'><h3>ضيف واجب</h3><form method='post' action='/homework/add'>"
