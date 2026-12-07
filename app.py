@@ -34,7 +34,7 @@ def db():
             print("db connect failed, falling back to sqlite:", e)
             g.db = sqlite3.connect("/tmp/study-fallback.db", timeout=15)
             g.db.row_factory = sqlite3.Row
-            for stmt in SCHEMA:
+            for stmt in statements("INTEGER PRIMARY KEY AUTOINCREMENT"):
                 g.db.execute(stmt)
             g.db.commit()
     return g.db
@@ -58,22 +58,33 @@ def sql(q, args=(), one=False, write=False):
         return dict(rows[0]) if rows else None
     return [dict(r) for r in rows]
 
-SCHEMA = [
- "CREATE TABLE IF NOT EXISTS users (id %s, username TEXT UNIQUE, email TEXT UNIQUE, pw TEXT, created_at TEXT, study_mode INTEGER DEFAULT 0)" % PK,
- "CREATE TABLE IF NOT EXISTS subjects (id %s, user_id INTEGER, name TEXT, created_at TEXT)" % PK,
- "CREATE TABLE IF NOT EXISTS lessons (id %s, user_id INTEGER, subject_id INTEGER, title TEXT, status TEXT DEFAULT 'todo', updated_at TEXT)" % PK,
- "CREATE TABLE IF NOT EXISTS certs (id %s, user_id INTEGER, title TEXT, issuer TEXT, year TEXT)" % PK,
- "CREATE TABLE IF NOT EXISTS materials (id %s, user_id INTEGER, filename TEXT, pages INTEGER DEFAULT 0, summary TEXT, cards TEXT, quiz TEXT, engine TEXT, created_at TEXT)" % PK,
- "CREATE TABLE IF NOT EXISTS plans (id %s, user_id INTEGER, subject TEXT, day TEXT, start_time TEXT, minutes INTEGER, done INTEGER DEFAULT 0)" % PK,
- "CREATE TABLE IF NOT EXISTS rounds (id %s, user_id INTEGER, lesson_id INTEGER, question TEXT, expected TEXT, tries INTEGER DEFAULT 0, created_at TEXT)" % PK,
- "CREATE TABLE IF NOT EXISTS learned (id %s, qkey TEXT UNIQUE, answer TEXT)" % PK,
+SCHEMA_T = [
+ "CREATE TABLE IF NOT EXISTS users (id {pk}, username TEXT UNIQUE, email TEXT UNIQUE, pw TEXT, created_at TEXT, study_mode INTEGER DEFAULT 0)",
+ "CREATE TABLE IF NOT EXISTS subjects (id {pk}, user_id INTEGER, name TEXT, created_at TEXT)",
+ "CREATE TABLE IF NOT EXISTS lessons (id {pk}, user_id INTEGER, subject_id INTEGER, title TEXT, status TEXT DEFAULT 'todo', updated_at TEXT)",
+ "CREATE TABLE IF NOT EXISTS certs (id {pk}, user_id INTEGER, title TEXT, issuer TEXT, year TEXT)",
+ "CREATE TABLE IF NOT EXISTS materials (id {pk}, user_id INTEGER, filename TEXT, pages INTEGER DEFAULT 0, summary TEXT, cards TEXT, quiz TEXT, engine TEXT, created_at TEXT)",
+ "CREATE TABLE IF NOT EXISTS plans (id {pk}, user_id INTEGER, subject TEXT, day TEXT, start_time TEXT, minutes INTEGER, done INTEGER DEFAULT 0)",
+ "CREATE TABLE IF NOT EXISTS rounds (id {pk}, user_id INTEGER, lesson_id INTEGER, question TEXT, expected TEXT, tries INTEGER DEFAULT 0, created_at TEXT)",
+ "CREATE TABLE IF NOT EXISTS learned (id {pk}, qkey TEXT UNIQUE, answer TEXT)",
 ]
+
+def statements(pk):
+    return [t.replace("{pk}", pk) for t in SCHEMA_T]
+
+SCHEMA = statements(PK)
 
 def init_db():
     if PG:
-        sql("CREATE SCHEMA IF NOT EXISTS study", write=True)
+        try:
+            sql("CREATE SCHEMA IF NOT EXISTS study", write=True)
+        except Exception as e:
+            print("schema create failed:", e)
     for stmt in SCHEMA:
-        sql(stmt, write=True)
+        try:
+            sql(stmt, write=True)
+        except Exception as e:
+            print("schema stmt failed:", e)
 
 # ---------------- auth ----------------
 def hash_pw(pw):
