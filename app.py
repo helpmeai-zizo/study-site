@@ -1601,7 +1601,7 @@ def mode_page(u, lessons, cur, result, stats=None, recent=None):
         head += "</div>"
         stage = head
     body = ("<div class='hero'><h1>وضع المذاكرة 🧠</h1>"
-            "<p class='muted'>قول وصلت لفين، والـ AI يسألك ويتابع معاك.</p></div>" + stats_block + pick + stage + rec)
+            "<p class='muted'>قول وصلت لفين، والـ AI يسألك ويتابع معاك.</p></div>" + stats_block + ((stage + pick) if cur else (pick + stage)) + rec)
     return base("وضع المذاكرة", body, "mode")
 
 CHAT_JS = """
