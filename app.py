@@ -1083,7 +1083,7 @@ CSS = """
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;padding:0}
 body{
-  color:var(--text); line-height:1.75; min-height:100vh; padding-bottom:104px;
+  color:var(--text); line-height:1.75; min-height:100vh; padding-bottom:132px;
   font-family:'Cairo',system-ui,-apple-system,'Segoe UI',Tahoma,sans-serif;
   font-size:16px; letter-spacing:0;
   background:
