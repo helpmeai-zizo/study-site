@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """دراسة AI — موقع مذاكرة ذكي. Flask + PostgreSQL + Groq."""
-import os, io, json, re, html, hashlib, secrets, sqlite3
+import os, io, json, re, html, hashlib, secrets, sqlite3, threading, uuid
 import urllib.request
 from datetime import datetime, date, timedelta
 from flask import Flask, request, redirect, session, g, jsonify, abort
@@ -13,6 +13,11 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or "study-ai-dev-secret"
 app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024
 PK = "SERIAL PRIMARY KEY" if PG else "INTEGER PRIMARY KEY AUTOINCREMENT"
+UPLOAD_DIR = "/tmp/study_uploads"
+try:
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+except Exception:
+    pass
 
 # ---------------- database ----------------
 def raw_conn():
@@ -80,7 +85,8 @@ def statements(pk):
 SCHEMA = statements(PK)
 
 def add_cols():
-    for tbl, col, typ in [("materials", "added_subject", "TEXT"), ("materials", "added_lessons", "TEXT")]:
+    for tbl, col, typ in [("materials", "added_subject", "TEXT"), ("materials", "added_lessons", "TEXT"),
+                          ("materials", "status", "TEXT")]:
         try:
             sql("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, col, typ), write=True)
         except Exception:
@@ -546,12 +552,48 @@ def toggle_mode():
     sql("UPDATE users SET study_mode = ? WHERE id = ?", (0 if u["study_mode"] else 1, u["id"]), write=True)
     return redirect(request.form.get("back") or "/home")
 
+def process_material(uid, mid, path, filename):
+    with app.app_context():
+        try:
+            with open(path, "rb") as fh:
+                blob = fh.read()
+            text, pages = extract_text(filename, blob)
+            text = clean(text)
+            if len(text) < 60:
+                sql("UPDATE materials SET status = 'error' WHERE id = ?", (mid,), write=True)
+                return
+            data, engine = make_material(text, filename)
+            added_subject, added_lessons = "", "[]"
+            try:
+                subs = sql("SELECT name FROM subjects WHERE user_id = ?", (uid,))
+                topics = topics_from(text, filename, subs)
+                if topics:
+                    nm, added = apply_topics(uid, topics["subject"], topics["lessons"])
+                    added_subject, added_lessons = nm, json.dumps(added, ensure_ascii=False)
+            except Exception as e:
+                print("topics failed:", e)
+            sql("UPDATE materials SET pages = ?, summary = ?, cards = ?, quiz = ?, engine = ?, "
+                "added_subject = ?, added_lessons = ?, status = 'ready' WHERE id = ?",
+                (pages, data.get("summary", ""), json.dumps(data.get("cards", []), ensure_ascii=False),
+                 json.dumps(data.get("quiz", []), ensure_ascii=False), engine, added_subject, added_lessons, mid), write=True)
+        except Exception as e:
+            print("process failed:", e)
+            try:
+                sql("UPDATE materials SET status = 'error' WHERE id = ?", (mid,), write=True)
+            except Exception:
+                pass
+        finally:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+
 # ---------------- routes: box ----------------
 @app.route("/box")
 @login_required
 def box():
     u = current_user()
-    mats = sql("SELECT id, filename, pages, engine, created_at FROM materials WHERE user_id = ? ORDER BY id DESC", (u["id"],))
+    mats = sql("SELECT id, filename, pages, engine, created_at, status FROM materials WHERE user_id = ? ORDER BY id DESC", (u["id"],))
     return box_page(u, mats, request.args.get("err", ""))
 
 @app.route("/box/upload", methods=["POST"])
@@ -560,33 +602,26 @@ def upload():
     u = current_user()
     f = request.files.get("file")
     if not f or not f.filename:
-        return redirect("/box?err=nofile")
-    try:
-        blob = f.read()
-        text, pages = extract_text(f.filename, blob)
-    except Exception:
-        return redirect("/box?err=extract")
-    text = clean(text)
-    if len(text) < 60:
-        return redirect("/box?err=empty")
-    data, engine = make_material(text, f.filename)
-    added_subject, added_lessons = "", "[]"
-    try:
-        subs = sql("SELECT name FROM subjects WHERE user_id = ?", (u["id"],))
-        topics = topics_from(text, f.filename, subs)
-        if topics:
-            nm, added = apply_topics(u["id"], topics["subject"], topics["lessons"])
-            added_subject, added_lessons = nm, json.dumps(added, ensure_ascii=False)
-    except Exception as e:
-        print("topics failed:", e)
-    sql("INSERT INTO materials (user_id, filename, pages, summary, cards, quiz, engine, created_at, added_subject, added_lessons) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (u["id"], f.filename[:120], pages, data.get("summary", ""),
-         json.dumps(data.get("cards", []), ensure_ascii=False),
-         json.dumps(data.get("quiz", []), ensure_ascii=False), engine, now(),
-         added_subject, added_lessons), write=True)
-    mid = sql("SELECT id FROM materials WHERE user_id = ? ORDER BY id DESC", (u["id"],), one=True)["id"]
-    return redirect("/box/%d" % mid)
+        return jsonify({"error": "nofile"}), 400
+    ext = os.path.splitext(f.filename)[1].lower()[:8]
+    path = os.path.join(UPLOAD_DIR, uuid.uuid4().hex + ext)
+    f.save(path)
+    sql("INSERT INTO materials (user_id, filename, pages, summary, cards, quiz, engine, created_at, status) "
+        "VALUES (?,?,?,?,?,?,?,?,?)",
+        (u["id"], f.filename[:120], 0, "", "[]", "[]", "", now(), "processing"), write=True)
+    row = sql("SELECT id FROM materials WHERE user_id = ? ORDER BY id DESC", (u["id"],), one=True)
+    mid = row["id"]
+    threading.Thread(target=process_material, args=(u["id"], mid, path, f.filename), daemon=True).start()
+    return jsonify({"id": mid})
+
+@app.route("/box/<int:mid>/status")
+@login_required
+def box_status(mid):
+    u = current_user()
+    m = sql("SELECT status FROM materials WHERE id = ? AND user_id = ?", (mid, u["id"]), one=True)
+    if not m:
+        return jsonify({"error": "notfound"}), 404
+    return jsonify({"status": m["status"] or "ready", "url": "/box/%d" % mid})
 
 @app.route("/box/<int:mid>")
 @login_required
@@ -595,6 +630,18 @@ def material(mid):
     m = sql("SELECT * FROM materials WHERE id = ? AND user_id = ?", (mid, u["id"]), one=True)
     if not m:
         abort(404)
+    if (m.get("status") or "ready") == "processing":
+        body = ("<div class='hero'><h1>📄 " + esc(m["filename"]) + "</h1>"
+                "<p class='muted'>الـ AI بيقرا الملف وبيعمل الفلاش كاردز والكويز والتلخيص…</p></div>"
+                "<div class='card' style='text-align:center'><div class='spin'></div>"
+                "<p class='muted'>الصفحة هتتحدّث لوحدها أول ما يخلص.</p></div>"
+                "<script>setTimeout(function(){location.reload();},3000);</script>")
+        return base("بيتعالج", body, "box")
+    if (m.get("status") or "ready") == "error":
+        body = ("<div class='hero'><h1>📄 " + esc(m["filename"]) + "</h1></div>"
+                "<div class='err'>مش قادر أقرا نص من الملف ده (يمكن صور بس أو ملف تالف). جرّب PDF فيه نص.</div>"
+                "<a class='btn ghost wide' href='/box'>رجوع للصندوق</a>")
+        return base("متعذّر", body, "box")
     cards = json.loads(m["cards"] or "[]")
     quiz = json.loads(m["quiz"] or "[]")
     return material_page(u, m, cards, quiz)
@@ -1195,7 +1242,23 @@ function uploadWithProgress(ev){
     pctEl.textContent='100%'; bar.style.width='100%';
     stage.textContent='خلص الرفع ✓ — الـ AI بيقرا الملف وبيعمل الفلاش كاردز والكويز والتلخيص...';
   };
-  xhr.onload=function(){ clearInterval(timer); window.location.href='/box'; };
+  xhr.onload=function(){
+    clearInterval(timer);
+    var d=null;
+    try{ d=JSON.parse(xhr.responseText); }catch(e){}
+    if(!d || !d.id){ ov.classList.remove('on'); alert('حصلت مشكلة في الرفع، جرّب تاني.'); return; }
+    pctEl.textContent='100%'; bar.style.width='100%';
+    stage.textContent='خلص الرفع ✓ — الـ AI بيقرا الملف وبيعمل الفلاش كاردز والكويز والتلخيص…';
+    var tries=0;
+    var iv=setInterval(function(){
+      tries++;
+      fetch('/box/'+d.id+'/status').then(function(r){return r.json();}).then(function(st){
+        if(st.status==='ready'){ clearInterval(iv); window.location.href='/box/'+d.id; }
+        else if(st.status==='error'){ clearInterval(iv); ov.classList.remove('on'); alert('مش قادر أقرا نص من الملف ده. جرّب PDF فيه نص.'); window.location.href='/box'; }
+        else if(tries>120){ clearInterval(iv); ov.classList.remove('on'); window.location.href='/box'; }
+      }).catch(function(){});
+    },2000);
+  };
   xhr.onerror=function(){ clearInterval(timer); ov.classList.remove('on'); alert('حصلت مشكلة في الرفع، جرّب تاني.'); };
   xhr.send(fd);
   return false;
@@ -1391,8 +1454,15 @@ def box_page(u, mats, err):
             "nofile": "اختار ملف الأول.", "extract": "الملف ده مش قادر أقراه. جرّب PDF أو Word أو Excel أو TXT.",
             "empty": "الملف مفيهوش نص كفاية (يمكن يكون صور بس)."}
     e = "<div class='err'>" + esc(msgs.get(err, "")) + "</div>" if err in msgs else ""
-    rows = "".join("<div class='row'><a href='/box/%d'>📄 %s</a><span class='muted'>%s</span></div>"
-                   % (m["id"], esc(m["filename"]), "AI" if m["engine"] == "ai" else "محلي") for m in mats) or "<p class='muted'>لسه مفيش ملفات. ارفع أول ملف.</p>"
+    def _tag(m):
+        st = m.get("status") or "ready"
+        if st == "processing":
+            return "<span class='chip todo'>بيتعالج…</span>"
+        if st == "error":
+            return "<span class='chip'>متعذّر</span>"
+        return "<span class='muted'>" + ("AI" if m["engine"] == "ai" else "محلي") + "</span>"
+    rows = "".join("<div class='row'><a href='/box/%d'>📄 %s</a>%s</div>"
+                   % (m["id"], esc(m["filename"]), _tag(m)) for m in mats) or "<p class='muted'>لسه مفيش ملفات. ارفع أول ملف.</p>"
     body = f"""
 <div class='hero'><h1>الصندوق 📦</h1>
 <p class='muted'>ارفع ملف الدراسة، والذكاء الاصطناعي يقراه ويعمل لك فلاش كاردز + كويز + تلخيص.</p></div>
