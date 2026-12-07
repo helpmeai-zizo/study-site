@@ -728,6 +728,10 @@ def mode_start():
     if not l:
         return redirect("/study-mode")
     items = ask_set(l["title"], l["subject"], 5)
+    if not items:
+        items = ask_set(l["title"], l["subject"], 5)
+    if not items:
+        return redirect("/study-mode?err=1")
     sql("INSERT INTO sets (user_id, lesson_id, subject, lesson, total, pos, created_at) VALUES (?,?,?,?,?,0,?)",
         (u["id"], lid, l["subject"], l["title"], len(items), now()), write=True)
     st = sql("SELECT id FROM sets WHERE user_id = ? ORDER BY id DESC", (u["id"],), one=True)
@@ -1549,11 +1553,14 @@ def mode_page(u, lessons, cur, result, stats=None, recent=None):
                    "<div class='stat'><b>" + str(st["streak"]) + " 🔥</b><span class='muted'>أيام متتالية</span></div>"
                    "<div class='stat'><b>" + str(st["pct"]) + "%</b><span class='muted'>نسبة الإجابة الصح</span></div>"
                    "</div></div>")
-    opts = "".join("<option value='%d'>%s — %s</option>" % (l["id"], esc(l["subject"]), esc(l["title"])) for l in lessons)
-    pick = ("<div class='card'><h3>اختار الدرس اللي خلصته</h3>"
+    cnt = ("<p class='muted'>عندك " + str(len(lessons)) + " درس جاهز للمذاكرة. اختار درس وابدأ.</p>")
+    opts = "".join("<option value='%d'%s>%s — %s</option>" % (l["id"], " selected" if i == 0 else "", esc(l["subject"]), esc(l["title"])) for i, l in enumerate(lessons))
+    errline = ("<div class='err'>مش قادر أجهّز الأسئلة دلوقتي. جرّب تاني بعد لحظة.</div>"
+               if request.args.get("err") else "")
+    pick = ("<div class='card'><h3>اختار الدرس اللي خلصته</h3>" + errline + cnt +
             "<p class='muted'>هسألك ٥ أسئلة متدرجة على الدرس. صح؟ نكمّل. غلط؟ نشرح الجزء ده تاني.</p>"
             "<form method='post' action='/study-mode/start' data-load='بيجهّز الأسئلة...'>"
-            "<select name='lesson_id' required><option value=''>— اختار درس —</option>" + opts + "</select>"
+            "<select name='lesson_id' required>" + opts + "</select>"
             "<button class='btn wide'>ابدأ مجموعة الأسئلة</button></form></div>")
     rec = ""
     if recent:
