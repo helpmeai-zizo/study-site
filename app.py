@@ -1598,7 +1598,8 @@ def mode_page(u, lessons, cur, result, stats=None, recent=None):
                      "<form method='post' action='/study-mode/start'><input type='hidden' name='lesson_id' value='" +
                      str(se["lesson_id"]) + "'><button class='btn wide'>مجموعة أسئلة تانية على نفس الدرس</button></form>")
         head += "</div>"
-        stage = head
+        stage = ("<a class='btn ghost sm' href='/study-mode' style='display:inline-block;margin:4px 0 10px'>↩ رجوع للمجموعات</a>"
+                 + head + "<style>nav{display:none!important} body{padding-bottom:28px}</style>")
     body = ("<div class='hero'><h1>وضع المذاكرة 🧠</h1>"
             "<p class='muted'>قول وصلت لفين، والـ AI يسألك ويتابع معاك.</p></div>" + stats_block + ((stage + pick) if cur else (pick + stage)) + rec)
     return base("وضع المذاكرة", body, "mode")
