@@ -1540,7 +1540,7 @@ def auth_page(kind, err=""):
     return base(title, body, logged=False)
 
 def home_page(u, done, total, pct, subs, mats, nextl, hw=None):
-    name = esc(u["username"])
+    name = esc((u.get("full_name") or u["username"]).strip().split(" ")[0] or u["username"])
     mode = "مفتوح" if u["study_mode"] else "مقفول"
     chips = "".join("<span class='chip'>%s</span>" % esc(s["name"]) for s in subs[:8])
     nxt = "".join("<div class='row' style='padding:9px 2px'><span>%s</span><span class='chip todo'>%s</span></div>" % (esc(x["title"]), esc(x["name"])) for x in nextl) or "<p class='muted'>مفيش دروس متبقية 👏</p>"
