@@ -5,6 +5,17 @@ import urllib.request
 from datetime import datetime, date, timedelta
 
 
+def ar_days(n):
+    """Arabic day count that reads naturally: يوم / يومين / 3 أيام / 12 يوم."""
+    if n == 1:
+        return "يوم"
+    if n == 2:
+        return "يومين"
+    if 3 <= n <= 10:
+        return str(n) + " أيام"
+    return str(n) + " يوم"
+
+
 def cairo_today():
     """Today's date in the student's own timezone (Africa/Cairo), not the server's UTC day."""
     try:
@@ -1529,7 +1540,7 @@ def home_page(u, done, total, pct, subs, mats, nextl, hw=None):
             diff = (d - today).days
         except Exception:
             diff = None
-        lbl = "النهاردة" if diff == 0 else ("متأخر " + str(-diff) + " يوم" if diff is not None and diff < 0 else ("بكرة" if diff == 1 else (("بعد " + str(diff) + " يوم") if diff is not None else "")))
+        lbl = "النهاردة" if diff == 0 else ("متأخر " + ar_days(-diff) if diff is not None and diff < 0 else ("بكرة" if diff == 1 else (("بعد " + ar_days(diff)) if diff is not None else "")))
         cl = "late" if diff is not None and diff < 0 else ("today" if diff == 0 else "soon")
         hwrows += ("<div class='row'><span>" + esc(r["title"]) + "</span><span class='due " + cl + "'>" + lbl + "</span></div>")
     if not hwrows:
@@ -1798,13 +1809,13 @@ def homework_page(u, rows):
             if r["done"]:
                 label = "تم ✓"
             elif diff < 0:
-                cls, label = "late", "متأخر " + str(-diff) + " يوم"
+                cls, label = "late", "متأخر " + ar_days(-diff)
             elif diff == 0:
                 cls, label = "today", "النهاردة"
             elif diff == 1:
                 cls, label = "soon", "بكرة"
             else:
-                cls, label = "soon", "بعد " + str(diff) + " يوم"
+                cls, label = "soon", "بعد " + ar_days(diff)
         items += ("<div class='row'><span style='" + ("text-decoration:line-through;opacity:.6" if r["done"] else "") + "'>"
                   + esc(r["title"]) + (" <span class='muted'>· " + esc(r["subject"]) + "</span>" if r["subject"] else "")
                   + "</span><span style='display:flex;gap:6px;align-items:center'>"
