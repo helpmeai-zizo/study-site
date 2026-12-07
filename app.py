@@ -1133,6 +1133,11 @@ input:focus,textarea:focus,select:focus{outline:none;border-color:var(--green);b
   box-shadow:0 0 0 4px rgba(62,224,166,.12)}
 label{font-size:13.5px;color:var(--dim);font-weight:600;display:block;margin-top:8px}
 .bar{height:11px;border-radius:99px;background:#05231a;border:1px solid rgba(52,211,153,.14);overflow:hidden;margin:10px 0}
+.prow{display:flex;align-items:center;gap:10px;margin:12px 0}
+.pname{flex:0 0 36%;font-size:14px;color:#d1fae5;line-height:1.35;overflow-wrap:anywhere;word-break:break-word}
+.pbar{flex:1 1 auto;min-width:40px;height:14px;border-radius:99px;background:#05231a;border:1px solid rgba(52,211,153,.18);overflow:hidden;display:block}
+.pbar > i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#34d399,#10b981);min-width:0}
+.ppct{flex:0 0 40px;text-align:center;font-size:12px;color:#8fbfa9;font-variant-numeric:tabular-nums}
 .bar > i{display:block;height:100%;border-radius:99px;
   background:linear-gradient(90deg,var(--green-2),var(--green));box-shadow:0 0 16px rgba(62,224,166,.55);transition:width .7s cubic-bezier(.2,.8,.2,1)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:12px;margin:6px 0}
@@ -1406,6 +1411,7 @@ def home_page(u, done, total, pct, subs, mats, nextl, hw=None):
     <div class='stat'><b>{mode}</b><span class='muted'>وضع المذاكرة</span></div>
   </div>
   <div class='bar'><i style='width:{pct}%'></i></div>
+  <p class='muted' style='margin:-4px 0 6px'>{('لسه مبدأتش. خلّص أول درس وهتلاقي الشريط بيتحرك.' if pct == 0 else 'كمّل من حيث وقفت.')}</p>
   <form method='post' action='/study-mode/toggle'><input type='hidden' name='back' value='/home'>
     <button class='btn {'ghost' if u['study_mode'] else ''} wide'>{'اقفل وضع المذاكرة' if u['study_mode'] else 'شغّل وضع المذاكرة'}</button>
   </form>
@@ -1422,17 +1428,17 @@ def home_page(u, done, total, pct, subs, mats, nextl, hw=None):
 
 def study_page(u, data, done, total):
     pct = int(done * 100 / total) if total else 0
-    rows_n = max(1, len(data))
-    bar_h = 34
-    chart = "<svg viewBox='0 0 340 " + str(rows_n * bar_h + 10) + "' width='100%' height='auto' role='img'>"
-    for i, d in enumerate(data):
-        y = i * bar_h + 6
-        w = int(200 * d["pct"] / 100)
-        chart += ("<text x='338' y='" + str(y + 16) + "' text-anchor='end' font-size='13' fill='#d1fae5'>" + esc(d["s"]["name"])[:14] + "</text>"
-                  "<rect x='18' y='" + str(y + 4) + "' width='200' height='14' rx='7' fill='#06251a' stroke='#1b5438'/>"
-                  "<rect x='" + str(18) + "' y='" + str(y + 4) + "' width='" + str(w) + "' height='14' rx='7' fill='#34d399'/>"
-                  "<text x='" + str(224) + "' y='" + str(y + 16) + "' font-size='12' fill='#8fbfa9'>" + str(d["pct"]) + "%</text>")
-    chart += "</svg>"
+    chart = ""
+    for d in data:
+        nm = esc(d["s"]["name"])
+        pc = str(d["pct"])
+        chart += ("<div class='prow'><span class='pname'>" + nm + "</span>"
+                  + "<span class='pbar'><i style='width:" + pc + "%'></i></span>"
+                  + "<span class='ppct'>" + pc + "%</span></div>")
+    if not chart:
+        chart = "<p class='muted'>لسه مفيش مواد. ضيف مادة تحت وابدأ.</p>"
+    zero = ("<p class='muted' style='margin:-4px 0 8px'>لسه مبدأتش. خلّص أول درس وهتلاقي الشريط بيتحرك.</p>"
+            if pct == 0 else "")
     blocks = ""
     for d in data:
         s = d["s"]
@@ -1459,7 +1465,9 @@ def study_page(u, data, done, total):
     body = f"""
 <div class='hero'><h1>صفحة المذاكرة</h1>
 <p class='muted'>ذاكرت {done} درس من {total} · {pct}% خلصت</p></div>
-<div class='card'><div class='bar'><i style='width:{pct}%'></i></div>
+<div class='card'><div class='row'><span class='muted'>تقدمك الكلي</span><b style='color:#6ee7b7'>{pct}%</b></div>
+<div class='bar'><i style='width:{pct}%'></i></div>
+{zero}
 <a class='btn ghost sm' href='/plan'>🗓️ نظّم وقت مذاكرتك</a></div>
 <div class='card'><h3>نسبة الإنجاز في كل مادة</h3>{chart}</div>
 {blocks}
