@@ -1046,6 +1046,24 @@ def save_name():
     sql("UPDATE users SET full_name = ? WHERE id = ?", (nm, u["id"]), write=True)
     return redirect("/profile")
 
+@app.route("/profile/account", methods=["POST"])
+@login_required
+def save_account():
+    u = current_user()
+    un = (request.form.get("username") or "").strip().lower()
+    em = (request.form.get("email") or "").strip().lower()
+    if not re.match(r"^[a-z0-9_.\-]{3,24}$", un):
+        return redirect("/profile?err=user")
+    if em and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", em):
+        return redirect("/profile?err=mail")
+    if sql("SELECT id FROM users WHERE username = ? AND id <> ?", (un, u["id"]), one=True):
+        return redirect("/profile?err=used")
+    if em and sql("SELECT id FROM users WHERE email = ? AND id <> ?", (em, u["id"]), one=True):
+        return redirect("/profile?err=mailused")
+    sql("UPDATE users SET username = ?, email = ? WHERE id = ?", (un, em or None, u["id"]), write=True)
+    return redirect("/profile?ok=1")
+
+
 @app.route("/profile/cert", methods=["POST"])
 @login_required
 def add_cert():
@@ -1877,6 +1895,16 @@ def profile_page(u, certs, done, total, nmats):
     cl = "".join("<div class='row'><span>🏅 <b>%s</b> <span class='muted'>%s %s</span></span>"
                  "<form method='post' action='/profile/cert/%d/delete' style='margin:0'><button class='btn ghost sm'>حذف</button></form></div>"
                  % (esc(c["title"]), esc(c["issuer"] or ""), esc(c["year"] or ""), c["id"]) for c in certs) or "<p class='muted'>مفيش سيرتيفيكيشنز لسه. ضيف أول واحد.</p>"
+    emailrow = ("<div class='row'><span class='muted'>الإيميل</span><b>" + esc(u["email"]) + "</b></div>") if u.get("email") else ""
+    acctmsg = ""
+    if request.args.get("ok"):
+        acctmsg = "<p class='muted' style='color:#34d399'>اتحفظ ✓</p>"
+    elif request.args.get("err") == "user":
+        acctmsg = "<p class='muted' style='color:#fca5a5'>اسم المستخدم لازم 3 حروف على الأقل، حروف إنجليزي أو أرقام أو _ . -</p>"
+    elif request.args.get("err") in ("used",):
+        acctmsg = "<p class='muted' style='color:#fca5a5'>اسم المستخدم ده محجوز، جرّب غيره.</p>"
+    elif request.args.get("err") in ("mail", "mailused"):
+        acctmsg = "<p class='muted' style='color:#fca5a5'>الإيميل ده مش صح أو محجوز.</p>"
     body = f"""
 <div class='hero'><h1>بروفايلي 👤</h1></div>
 <div class='card'>
@@ -1886,7 +1914,15 @@ def profile_page(u, certs, done, total, nmats):
     <button class='btn sm'>حفظ الاسم</button>
   </form>
   <div class='row'><span class='muted'>اسم المستخدم</span><b>{esc(u['username'])}</b></div>
-  <div class='row'><span class='muted'>الإيميل</span><b>{esc(u['email'])}</b></div>
+  {emailrow}
+  <form method='post' action='/profile/account' style='margin:8px 0 14px'>
+    <label>اسم المستخدم</label>
+    <input name='username' value='{esc(u['username'])}' maxlength='24' required>
+    <label>الإيميل (اختياري)</label>
+    <input name='email' value='{esc(u['email'] or '')}' placeholder='سيبها فاضية لو مش عايز'>
+    <button class='btn sm'>حفظ بيانات الدخول</button>
+  </form>
+  {acctmsg}
   <div class='row'><span class='muted'>تاريخ الانضمام</span><b>{esc((u['created_at'] or '')[:10])}</b></div>
 </div>
 <div class='card'><h3>إحصائياتي</h3>
