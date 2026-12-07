@@ -1,0 +1,1044 @@
+# -*- coding: utf-8 -*-
+"""دراسة AI — موقع مذاكرة ذكي. Flask + PostgreSQL + Groq."""
+import os, io, json, re, html, hashlib, secrets, sqlite3
+import urllib.request
+from datetime import datetime, date, timedelta
+from flask import Flask, request, redirect, session, g, jsonify, abort
+
+DB_URL = (os.environ.get("DATABASE_URL") or "").strip()
+GROQ_KEY = (os.environ.get("GROQ_API_KEY") or "").strip()
+PG = DB_URL.startswith("postgres")
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY") or "study-ai-dev-secret"
+app.config["MAX_CONTENT_LENGTH"] = 12 * 1024 * 1024
+PK = "SERIAL PRIMARY KEY" if PG else "INTEGER PRIMARY KEY AUTOINCREMENT"
+
+# ---------------- database ----------------
+def raw_conn():
+    if PG:
+        import psycopg2
+        from psycopg2.extras import RealDictCursor
+        return psycopg2.connect(DB_URL, connect_timeout=10, cursor_factory=RealDictCursor)
+    path = os.environ.get("SQLITE_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "study.db")
+    c = sqlite3.connect(path, timeout=15)
+    c.row_factory = sqlite3.Row
+    return c
+
+def db():
+    if "db" not in g:
+        g.db = raw_conn()
+    return g.db
+
+@app.teardown_appcontext
+def _close_db(exc):
+    c = g.pop("db", None)
+    if c is not None:
+        try: c.close()
+        except Exception: pass
+
+def sql(q, args=(), one=False, write=False):
+    q2 = q.replace("?", "%s") if PG else q
+    cur = db().cursor()
+    cur.execute(q2, args)
+    if write:
+        db().commit()
+        return cur
+    rows = cur.fetchall()
+    if one:
+        return dict(rows[0]) if rows else None
+    return [dict(r) for r in rows]
+
+SCHEMA = [
+ "CREATE TABLE IF NOT EXISTS users (id %s, username TEXT UNIQUE, email TEXT UNIQUE, pw TEXT, created_at TEXT, study_mode INTEGER DEFAULT 0)" % PK,
+ "CREATE TABLE IF NOT EXISTS subjects (id %s, user_id INTEGER, name TEXT, created_at TEXT)" % PK,
+ "CREATE TABLE IF NOT EXISTS lessons (id %s, user_id INTEGER, subject_id INTEGER, title TEXT, status TEXT DEFAULT 'todo', updated_at TEXT)" % PK,
+ "CREATE TABLE IF NOT EXISTS certs (id %s, user_id INTEGER, title TEXT, issuer TEXT, year TEXT)" % PK,
+ "CREATE TABLE IF NOT EXISTS materials (id %s, user_id INTEGER, filename TEXT, pages INTEGER DEFAULT 0, summary TEXT, cards TEXT, quiz TEXT, engine TEXT, created_at TEXT)" % PK,
+ "CREATE TABLE IF NOT EXISTS plans (id %s, user_id INTEGER, subject TEXT, day TEXT, start_time TEXT, minutes INTEGER, done INTEGER DEFAULT 0)" % PK,
+ "CREATE TABLE IF NOT EXISTS rounds (id %s, user_id INTEGER, lesson_id INTEGER, question TEXT, expected TEXT, tries INTEGER DEFAULT 0, created_at TEXT)" % PK,
+ "CREATE TABLE IF NOT EXISTS learned (id %s, qkey TEXT UNIQUE, answer TEXT)" % PK,
+]
+
+def init_db():
+    for stmt in SCHEMA:
+        sql(stmt, write=True)
+
+# ---------------- auth ----------------
+def hash_pw(pw):
+    salt = secrets.token_hex(8)
+    h = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt.encode(), 120000).hex()
+    return salt + "$" + h
+
+def check_pw(pw, stored):
+    try:
+        salt, h = (stored or "").split("$", 1)
+    except ValueError:
+        return False
+    return hashlib.pbkdf2_hmac("sha256", pw.encode(), salt.encode(), 120000).hex() == h
+
+def current_user():
+    uid = session.get("uid")
+    if not uid:
+        return None
+    return sql("SELECT * FROM users WHERE id = ?", (uid,), one=True)
+
+def login_required(fn):
+    def wrap(*a, **kw):
+        if not current_user():
+            return redirect("/login")
+        return fn(*a, **kw)
+    wrap.__name__ = fn.__name__
+    return wrap
+
+# ---------------- AI ----------------
+GEMINI_KEY = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+GEMINI_MODELS = ["gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
+GROQ_MODELS = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+
+def _post_json(url, body, headers, timeout):
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+def _gemini(messages, temperature, max_tokens, json_mode, timeout):
+    if not GEMINI_KEY:
+        return None
+    prompt = "\n\n".join(m["content"] for m in messages if m.get("role") != "system")
+    for model in GEMINI_MODELS:
+        body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens}}
+        if json_mode:
+            body["generationConfig"]["responseMimeType"] = "application/json"
+        try:
+            data = _post_json("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s" % (model, GEMINI_KEY),
+                              body, {"Content-Type": "application/json"}, timeout)
+            parts = data["candidates"][0]["content"]["parts"]
+            txt = "".join(p.get("text", "") for p in parts)
+            if txt.strip():
+                return txt
+        except Exception:
+            continue
+    return None
+
+def _groq(messages, temperature, max_tokens, json_mode, timeout):
+    if not GROQ_KEY:
+        return None
+    for model in GROQ_MODELS:
+        body = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+        try:
+            data = _post_json("https://api.groq.com/openai/v1/chat/completions", body,
+                              {"Authorization": "Bearer " + GROQ_KEY, "Content-Type": "application/json"}, timeout)
+            txt = data["choices"][0]["message"]["content"]
+            if txt and txt.strip():
+                return txt
+        except Exception:
+            continue
+    return None
+
+def ai_chat(messages, temperature=0.4, max_tokens=1600, json_mode=False, timeout=25):
+    """Gemini first, Groq as backup, None if neither answers."""
+    txt = _gemini(messages, temperature, max_tokens, json_mode, timeout)
+    if txt:
+        return txt
+    return _groq(messages, temperature, max_tokens, json_mode, timeout)
+
+def parse_json(txt):
+    if not txt:
+        return None
+    t = txt.strip()
+    t = re.sub(r"^```(json)?", "", t).strip()
+    t = re.sub(r"```$", "", t).strip()
+    try:
+        return json.loads(t)
+    except Exception:
+        pass
+    i, j = t.find("{"), t.rfind("}")
+    if i >= 0 and j > i:
+        try:
+            return json.loads(t[i:j+1])
+        except Exception:
+            return None
+    return None
+
+# ---------------- file text ----------------
+def extract_text(filename, blob):
+    low = (filename or "").lower()
+    if low.endswith(".pdf"):
+        from pypdf import PdfReader
+        r = PdfReader(io.BytesIO(blob))
+        return "\n".join((p.extract_text() or "") for p in r.pages), len(r.pages)
+    if low.endswith(".docx"):
+        import docx
+        d = docx.Document(io.BytesIO(blob))
+        return "\n".join(p.text for p in d.paragraphs), 0
+    if low.endswith((".xlsx", ".xlsm")):
+        import openpyxl
+        wb = openpyxl.load_workbook(io.BytesIO(blob), data_only=True, read_only=True)
+        out = []
+        for ws in wb.worksheets:
+            out.append("## " + str(ws.title))
+            for row in ws.iter_rows(values_only=True):
+                cells = [str(c) for c in row if c is not None]
+                if cells:
+                    out.append(" | ".join(cells))
+        return "\n".join(out), len(wb.worksheets)
+    return blob.decode("utf-8", "ignore"), 0
+
+def clean(t):
+    t = re.sub(r"[ \t]+", " ", t or "")
+    t = re.sub(r"\n{3,}", "\n\n", t)
+    return t.strip()
+
+SENT_SPLIT = re.compile(r"(?<=[.!?؟।])\s+|\n+")
+
+def local_material(text):
+    """Fallback when the AI is unavailable: extractive summary + cards from the text."""
+    t = clean(text)
+    sentences = [s.strip() for s in SENT_SPLIT.split(t) if len(s.strip()) > 40]
+    summary = " ".join(sentences[:9])[:1200] or t[:1200]
+    cards = []
+    for s in sentences:
+        if len(cards) >= 12:
+            break
+        parts = re.split(r"\s*[:–-]\s*", s, maxsplit=1)
+        if len(parts) == 2 and 8 < len(parts[0]) < 90 and len(parts[1]) > 15:
+            cards.append({"front": parts[0].strip(), "back": parts[1].strip()[:300]})
+        else:
+            words = s.split()
+            if len(words) > 8:
+                cards.append({"front": "أكمل: " + " ".join(words[:6]) + " ...", "back": s[:300]})
+    quiz = []
+    for i, c in enumerate(cards[:8]):
+        others = [o["back"][:90] for j, o in enumerate(cards) if j != i][:3]
+        opts = [c["back"][:90]] + others
+        while len(opts) < 4:
+            opts.append("لا شيء ممّا سبق")
+        quiz.append({"q": "إيه الإجابة الصح عن: " + c["front"][:120], "options": opts, "answer": 0,
+                     "why": "الإجابة مأخوذة من نص الملف."})
+    return {"summary": summary, "points": [s[:180] for s in sentences[9:14]],
+            "cards": cards, "quiz": quiz}
+
+def make_material(text, filename):
+    text = clean(text)[:16000]
+    prompt = (
+        "أنت مدرّس مصري بسيط وواضح. عندك محتوى ملف دراسي اسمه: " + filename + "\n"
+        "لخّصه واعمل منه مواد مذاكرة بالعربي المصري.\n"
+        "رجّع JSON فقط بالمفاتيح دي:\n"
+        '{"summary": "ملخص 6-10 جمل", "points": ["5-8 نقاط مهمة"], '
+        '"cards": [{"front": "سؤال/مصطلح", "back": "الإجابة"}], '
+        '"quiz": [{"q": "سؤال", "options": ["أ","ب","ج","د"], "answer": 0, "why": "سبب مختصر"}]}\n'
+        "اعمل 10-14 كارت و6-8 أسئلة كويز، كلها من المحتوى نفسه. الإجابة الصح في الكويز لازم تكون موجودة في options.\n\n"
+        "المحتوى:\n" + text
+    )
+    out = ai_chat([{"role": "user", "content": prompt}], json_mode=True, max_tokens=2600)
+    data = parse_json(out)
+    if not data or not data.get("cards") or not data.get("quiz"):
+        return local_material(text), "local"
+    data.setdefault("summary", "")
+    data.setdefault("points", [])
+    fixed = []
+    for item in data.get("quiz", [])[:10]:
+        opts = [str(o) for o in (item.get("options") or [])][:4]
+        if len(opts) < 2:
+            continue
+        try:
+            ans = int(item.get("answer", 0))
+        except Exception:
+            ans = 0
+        ans = max(0, min(ans, len(opts) - 1))
+        fixed.append({"q": str(item.get("q", ""))[:400], "options": opts, "answer": ans,
+                      "why": str(item.get("why", ""))[:300]})
+    data["quiz"] = fixed
+    data["cards"] = [{"front": str(c.get("front", ""))[:200], "back": str(c.get("back", ""))[:400]}
+                     for c in data.get("cards", []) if isinstance(c, dict)][:16]
+    return data, "ai"
+
+# ---------------- study mode AI ----------------
+def ask_question(lesson, subject, context=""):
+    prompt = (
+        "أنت مدرّس مصري بيذاكر مع طالب في تانية إعدادي. الدرس: «" + lesson + "» والمادة: «" + subject + "».\n"
+        + (("محتوى الملف اللي ذاكره الطالب:\n" + context[:4000] + "\n") if context else "")
+        + "اسأل سؤال واحد قصير يتأكد إنه فهم الدرس (مش سؤال حفظ أرقام).\n"
+        'رجّع JSON فقط: {"question": "...", "expected": "الإجابة النموذجية في سطرين", "hint": "تلميح قصير"}'
+    )
+    data = parse_json(ai_chat([{"role": "user", "content": prompt}], json_mode=True, max_tokens=500, temperature=0.6))
+    if data and data.get("question"):
+        return {"question": str(data["question"])[:400],
+                "expected": str(data.get("expected", ""))[:800],
+                "hint": str(data.get("hint", ""))[:200], "engine": "ai"}
+    return {"question": "اكتب أهم فكرة اتعلّمتها في درس «" + lesson + "» وإزاي تستخدمها في مسألة.",
+            "expected": "", "hint": "اكتب اللي فهمته بكلامك.", "engine": "local"}
+
+def grade_answer(question, expected, answer, subject):
+    prompt = (
+        "أنت مدرّس مصري. المادة: «" + subject + "».\nالسؤال: " + question +
+        "\nالإجابة النموذجية: " + (expected or "(غير محددة)") +
+        "\nإجابة الطالب: " + answer + "\n"
+        "قيّم الإجابة: صح لو المعنى صحيح حتى لو الصيغة مختلفة.\n"
+        'رجّع JSON فقط: {"correct": true أو false, "feedback": "تعليق قصير جدًا", '
+        '"explain": "لو غلط: إعادة شرح مبسطة للجزء اللي غلط فيه في 3-5 جمل + مثال"}'
+    )
+    data = parse_json(ai_chat([{"role": "user", "content": prompt}], json_mode=True, max_tokens=700, temperature=0.3))
+    if data and "correct" in data:
+        return {"correct": bool(data.get("correct")), "feedback": str(data.get("feedback", ""))[:400],
+                "explain": str(data.get("explain", ""))[:1500], "engine": "ai"}
+    a, e = (answer or "").lower(), (expected or "").lower()
+    words = set(w for w in re.findall(r"\w{4,}", e))
+    hit = sum(1 for w in words if w in a)
+    ok = bool(answer.strip()) and (len(answer.strip()) > 25 if not words else hit >= max(1, len(words) // 3))
+    return {"correct": ok, "feedback": "تم التقييم بالكلمات المفتاحية." if ok else "الإجابة ناقصة.",
+            "explain": "" if ok else "راجع الجزء ده من الدرس تاني: " + (expected or question),
+            "engine": "local"}
+
+# ---------------- helpers ----------------
+def now():
+    return datetime.utcnow().isoformat(timespec="seconds")
+
+def seed(uid):
+    rows = [("رياضيات", ["الأعداد النسبية", "الحدود والمقادير الجبرية", "المعادلات", "الهندسة التحليلية"]),
+            ("علوم", ["المادة وتركيبها", "الجدول الدوري", "الضوء والصوت"]),
+            ("لغة عربية", ["النحو: المبتدأ والخبر", "البلاغة: التشبيه", "قصة القراءة"]),
+            ("English", ["Unit 1 Vocabulary", "Unit 2 Grammar", "Writing a paragraph"]),
+            ("دراسات اجتماعية", ["جغرافيا مصر", "تاريخ مصر الحديث"])]
+    for name, lessons in rows:
+        sql("INSERT INTO subjects (user_id, name, created_at) VALUES (?,?,?)", (uid, name, now()), write=True)
+        sid = sql("SELECT id FROM subjects WHERE user_id = ? ORDER BY id DESC", (uid,), one=True)["id"]
+        for t in lessons:
+            sql("INSERT INTO lessons (user_id, subject_id, title, status, updated_at) VALUES (?,?,?,?,?)",
+                (uid, sid, t, "todo", now()), write=True)
+
+def progress(uid):
+    total = sql("SELECT COUNT(*) AS c FROM lessons WHERE user_id = ?", (uid,), one=True)["c"]
+    done = sql("SELECT COUNT(*) AS c FROM lessons WHERE user_id = ? AND status = 'done'", (uid,), one=True)["c"]
+    return int(done or 0), int(total or 0)
+
+def latest_context(uid):
+    m = sql("SELECT summary FROM materials WHERE user_id = ? ORDER BY id DESC", (uid,), one=True)
+    return (m or {}).get("summary") or ""
+
+# ---------------- routes: auth ----------------
+@app.route("/")
+def index():
+    if current_user():
+        return redirect("/home")
+    return landing_page()
+
+@app.route("/signup", methods=["GET", "POST"])
+def signup():
+    err = ""
+    if request.method == "POST":
+        username = (request.form.get("username") or "").strip()
+        email = (request.form.get("email") or "").strip().lower()
+        pw = request.form.get("password") or ""
+        if len(username) < 3:
+            err = "اسم المستخدم لازم 3 حروف على الأقل"
+        elif "@" not in email or "." not in email:
+            err = "اكتب إيميل صحيح"
+        elif len(pw) < 6:
+            err = "كلمة السر لازم 6 حروف على الأقل"
+        elif sql("SELECT id FROM users WHERE username = ?", (username,), one=True):
+            err = "اسم المستخدم ده محجوز، جرّب اسم تاني"
+        elif sql("SELECT id FROM users WHERE email = ?", (email,), one=True):
+            err = "الإيميل ده مسجل قبل كده"
+        if not err:
+            sql("INSERT INTO users (username, email, pw, created_at) VALUES (?,?,?,?)",
+                (username, email, hash_pw(pw), now()), write=True)
+            u = sql("SELECT * FROM users WHERE username = ?", (username,), one=True)
+            session["uid"] = u["id"]
+            seed(u["id"])
+            return redirect("/home")
+    return auth_page("signup", err)
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    err = ""
+    if request.method == "POST":
+        who = (request.form.get("who") or "").strip()
+        pw = request.form.get("password") or ""
+        u = sql("SELECT * FROM users WHERE username = ? OR email = ?", (who, who.lower()), one=True)
+        if u and check_pw(pw, u["pw"]):
+            session["uid"] = u["id"]
+            return redirect("/home")
+        err = "اسم المستخدم أو كلمة السر غلط"
+    return auth_page("login", err)
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect("/")
+
+# ---------------- routes: main pages ----------------
+@app.route("/home")
+@login_required
+def home():
+    u = current_user()
+    done, total = progress(u["id"])
+    pct = int(done * 100 / total) if total else 0
+    subs = sql("SELECT * FROM subjects WHERE user_id = ? ORDER BY id", (u["id"],))
+    mats = sql("SELECT id, filename, created_at, engine FROM materials WHERE user_id = ? ORDER BY id DESC LIMIT 3", (u["id"],))
+    nextl = sql("SELECT l.title, s.name FROM lessons l JOIN subjects s ON s.id = l.subject_id "
+                "WHERE l.user_id = ? AND l.status = 'todo' ORDER BY l.id LIMIT 3", (u["id"],))
+    return home_page(u, done, total, pct, subs, mats, nextl)
+
+@app.route("/study")
+@login_required
+def study():
+    u = current_user()
+    subs = sql("SELECT * FROM subjects WHERE user_id = ? ORDER BY id", (u["id"],))
+    data = []
+    for s in subs:
+        ls = sql("SELECT * FROM lessons WHERE subject_id = ? ORDER BY id", (s["id"],))
+        d = sum(1 for l in ls if l["status"] == "done")
+        data.append({"s": s, "lessons": ls, "done": d, "total": len(ls),
+                     "pct": int(d * 100 / len(ls)) if ls else 0})
+    done, total = progress(u["id"])
+    return study_page(u, data, done, total)
+
+@app.route("/study/subject", methods=["POST"])
+@login_required
+def add_subject():
+    u = current_user()
+    name = (request.form.get("name") or "").strip()
+    if name:
+        sql("INSERT INTO subjects (user_id, name, created_at) VALUES (?,?,?)", (u["id"], name[:60], now()), write=True)
+    return redirect("/study")
+
+@app.route("/study/lesson", methods=["POST"])
+@login_required
+def add_lesson():
+    u = current_user()
+    sid = request.form.get("subject_id", type=int)
+    title = (request.form.get("title") or "").strip()
+    if sid and title:
+        own = sql("SELECT id FROM subjects WHERE id = ? AND user_id = ?", (sid, u["id"]), one=True)
+        if own:
+            sql("INSERT INTO lessons (user_id, subject_id, title, status, updated_at) VALUES (?,?,?,?,?)",
+                (u["id"], sid, title[:120], "todo", now()), write=True)
+    return redirect("/study")
+
+@app.route("/study/lesson/<int:lid>/toggle", methods=["POST"])
+@login_required
+def toggle_lesson(lid):
+    u = current_user()
+    l = sql("SELECT * FROM lessons WHERE id = ? AND user_id = ?", (lid, u["id"]), one=True)
+    if l:
+        new = "todo" if l["status"] == "done" else "done"
+        sql("UPDATE lessons SET status = ?, updated_at = ? WHERE id = ?", (new, now(), lid), write=True)
+    return redirect(request.form.get("back") or "/study")
+
+@app.route("/study/lesson/<int:lid>/delete", methods=["POST"])
+@login_required
+def del_lesson(lid):
+    u = current_user()
+    sql("DELETE FROM lessons WHERE id = ? AND user_id = ?", (lid, u["id"]), write=True)
+    return redirect("/study")
+
+@app.route("/study/subject/<int:sid>/delete", methods=["POST"])
+@login_required
+def del_subject(sid):
+    u = current_user()
+    sql("DELETE FROM lessons WHERE subject_id = ? AND user_id = ?", (sid, u["id"]), write=True)
+    sql("DELETE FROM subjects WHERE id = ? AND user_id = ?", (sid, u["id"]), write=True)
+    return redirect("/study")
+
+@app.route("/study-mode/toggle", methods=["POST"])
+@login_required
+def toggle_mode():
+    u = current_user()
+    sql("UPDATE users SET study_mode = ? WHERE id = ?", (0 if u["study_mode"] else 1, u["id"]), write=True)
+    return redirect(request.form.get("back") or "/home")
+
+# ---------------- routes: box ----------------
+@app.route("/box")
+@login_required
+def box():
+    u = current_user()
+    mats = sql("SELECT id, filename, pages, engine, created_at FROM materials WHERE user_id = ? ORDER BY id DESC", (u["id"],))
+    return box_page(u, mats, request.args.get("err", ""))
+
+@app.route("/box/upload", methods=["POST"])
+@login_required
+def upload():
+    u = current_user()
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return redirect("/box?err=nofile")
+    try:
+        blob = f.read()
+        text, pages = extract_text(f.filename, blob)
+    except Exception:
+        return redirect("/box?err=extract")
+    text = clean(text)
+    if len(text) < 60:
+        return redirect("/box?err=empty")
+    data, engine = make_material(text, f.filename)
+    sql("INSERT INTO materials (user_id, filename, pages, summary, cards, quiz, engine, created_at) VALUES (?,?,?,?,?,?,?,?)",
+        (u["id"], f.filename[:120], pages, data.get("summary", ""),
+         json.dumps(data.get("cards", []), ensure_ascii=False),
+         json.dumps(data.get("quiz", []), ensure_ascii=False), engine, now()), write=True)
+    mid = sql("SELECT id FROM materials WHERE user_id = ? ORDER BY id DESC", (u["id"],), one=True)["id"]
+    return redirect("/box/%d" % mid)
+
+@app.route("/box/<int:mid>")
+@login_required
+def material(mid):
+    u = current_user()
+    m = sql("SELECT * FROM materials WHERE id = ? AND user_id = ?", (mid, u["id"]), one=True)
+    if not m:
+        abort(404)
+    cards = json.loads(m["cards"] or "[]")
+    quiz = json.loads(m["quiz"] or "[]")
+    return material_page(u, m, cards, quiz)
+
+@app.route("/box/<int:mid>/delete", methods=["POST"])
+@login_required
+def del_material(mid):
+    u = current_user()
+    sql("DELETE FROM materials WHERE id = ? AND user_id = ?", (mid, u["id"]), write=True)
+    return redirect("/box")
+
+# ---------------- routes: study mode ----------------
+@app.route("/study-mode")
+@login_required
+def study_mode():
+    u = current_user()
+    rid = request.args.get("r", type=int)
+    rnd = None
+    result = None
+    if rid:
+        rnd = sql("SELECT * FROM rounds WHERE id = ? AND user_id = ?", (rid, u["id"]), one=True)
+        if rnd and rnd.get("tries") and rnd["tries"] >= 0:
+            pass
+    lessons = sql("SELECT l.id, l.title, s.name AS subject FROM lessons l JOIN subjects s ON s.id = l.subject_id "
+                  "WHERE l.user_id = ? ORDER BY s.id, l.id", (u["id"],))
+    return mode_page(u, lessons, rnd, result)
+
+@app.route("/study-mode/start", methods=["POST"])
+@login_required
+def mode_start():
+    u = current_user()
+    lid = request.form.get("lesson_id", type=int)
+    l = sql("SELECT l.title, s.name AS subject FROM lessons l JOIN subjects s ON s.id = l.subject_id "
+            "WHERE l.id = ? AND l.user_id = ?", (lid, u["id"]), one=True)
+    if not l:
+        return redirect("/study-mode")
+    q = ask_question(l["title"], l["subject"], latest_context(u["id"]))
+    sql("INSERT INTO rounds (user_id, lesson_id, question, expected, tries, created_at) VALUES (?,?,?,?,0,?)",
+        (u["id"], lid, q["question"], q["expected"] + ("\n" + q["hint"] if q["hint"] else ""), now()), write=True)
+    rid = sql("SELECT id FROM rounds WHERE user_id = ? ORDER BY id DESC", (u["id"],), one=True)["id"]
+    return redirect("/study-mode?r=%d" % rid)
+
+@app.route("/study-mode/answer", methods=["POST"])
+@login_required
+def mode_answer():
+    u = current_user()
+    rid = request.form.get("round_id", type=int)
+    answer = (request.form.get("answer") or "").strip()
+    rnd = sql("SELECT * FROM rounds WHERE id = ? AND user_id = ?", (rid, u["id"]), one=True)
+    if not rnd:
+        return redirect("/study-mode")
+    l = sql("SELECT l.title, s.name AS subject FROM lessons l JOIN subjects s ON s.id = l.subject_id WHERE l.id = ?", (rnd["lesson_id"],), one=True)
+    res = grade_answer(rnd["question"], rnd["expected"], answer, l["subject"] if l else "")
+    sql("UPDATE rounds SET tries = tries + 1 WHERE id = ?", (rid,), write=True)
+    if res["correct"]:
+        sql("UPDATE lessons SET status = 'done', updated_at = ? WHERE id = ? AND user_id = ?", (now(), rnd["lesson_id"], u["id"]), write=True)
+    rnd = sql("SELECT * FROM rounds WHERE id = ?", (rid,), one=True)
+    lessons = sql("SELECT l.id, l.title, s.name AS subject FROM lessons l JOIN subjects s ON s.id = l.subject_id "
+                  "WHERE l.user_id = ? ORDER BY s.id, l.id", (u["id"],))
+    return mode_page(u, lessons, rnd, {"answer": answer, "res": res, "lesson": l})
+
+# ---------------- routes: plan ----------------
+@app.route("/plan")
+@login_required
+def plan():
+    u = current_user()
+    rows = sql("SELECT * FROM plans WHERE user_id = ? ORDER BY day, start_time", (u["id"],))
+    subs = sql("SELECT name FROM subjects WHERE user_id = ? ORDER BY id", (u["id"],))
+    return plan_page(u, rows, subs)
+
+@app.route("/plan/add", methods=["POST"])
+@login_required
+def plan_add():
+    u = current_user()
+    subject = (request.form.get("subject") or "").strip()[:60]
+    day = (request.form.get("day") or "").strip()[:20]
+    start = (request.form.get("start_time") or "").strip()[:10]
+    minutes = request.form.get("minutes", type=int) or 30
+    if subject and day:
+        sql("INSERT INTO plans (user_id, subject, day, start_time, minutes, done) VALUES (?,?,?,?,?,0)",
+            (u["id"], subject, day, start, max(5, min(minutes, 300))), write=True)
+    return redirect("/plan")
+
+@app.route("/plan/<int:pid>/toggle", methods=["POST"])
+@login_required
+def plan_toggle(pid):
+    u = current_user()
+    p = sql("SELECT * FROM plans WHERE id = ? AND user_id = ?", (pid, u["id"]), one=True)
+    if p:
+        sql("UPDATE plans SET done = ? WHERE id = ?", (0 if p["done"] else 1, pid), write=True)
+    return redirect("/plan")
+
+@app.route("/plan/<int:pid>/delete", methods=["POST"])
+@login_required
+def plan_del(pid):
+    u = current_user()
+    sql("DELETE FROM plans WHERE id = ? AND user_id = ?", (pid, u["id"]), write=True)
+    return redirect("/plan")
+
+# ---------------- routes: profile ----------------
+@app.route("/profile")
+@login_required
+def profile():
+    u = current_user()
+    certs = sql("SELECT * FROM certs WHERE user_id = ? ORDER BY id DESC", (u["id"],))
+    done, total = progress(u["id"])
+    nmats = sql("SELECT COUNT(*) AS c FROM materials WHERE user_id = ?", (u["id"],), one=True)["c"]
+    return profile_page(u, certs, done, total, int(nmats or 0))
+
+@app.route("/profile/cert", methods=["POST"])
+@login_required
+def add_cert():
+    u = current_user()
+    title = (request.form.get("title") or "").strip()
+    issuer = (request.form.get("issuer") or "").strip()
+    year = (request.form.get("year") or "").strip()
+    if title:
+        sql("INSERT INTO certs (user_id, title, issuer, year) VALUES (?,?,?,?)",
+            (u["id"], title[:80], issuer[:80], year[:10]), write=True)
+    return redirect("/profile")
+
+@app.route("/profile/cert/<int:cid>/delete", methods=["POST"])
+@login_required
+def del_cert(cid):
+    u = current_user()
+    sql("DELETE FROM certs WHERE id = ? AND user_id = ?", (cid, u["id"]), write=True)
+    return redirect("/profile")
+
+# ---------------- api ----------------
+@app.route("/api/health")
+def health():
+    out = {"ok": True, "db": False, "ai": "none"}
+    try:
+        sql("SELECT 1 AS x", one=True)
+        out["db"] = True
+    except Exception:
+        pass
+    if os.environ.get("GEMINI_API_KEY"):
+        out["ai"] = "gemini"
+    elif GROQ_KEY:
+        out["ai"] = "groq"
+    return jsonify(out)
+
+@app.route("/api/cards/<int:mid>")
+@login_required
+def api_cards(mid):
+    u = current_user()
+    m = sql("SELECT cards FROM materials WHERE id = ? AND user_id = ?", (mid, u["id"]), one=True)
+    if not m:
+        return jsonify({"error": "not found"}), 404
+    return jsonify({"cards": json.loads(m["cards"] or "[]")})
+
+try:
+    with app.app_context():
+        init_db()
+except Exception as _e:
+    print("init_db failed:", _e)
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
+
+# ================= UI =================
+CSS = """
+:root{--bg:#04170f;--bg2:#062a1b;--panel:#0a2f20;--panel2:#0d3a27;--line:#1b5438;
+--green:#34d399;--green2:#10b981;--deep:#0b3d2e;--mint:#d1fae5;--txt:#eafff6;--dim:#8fbfa9;
+--amber:#fbbf24;--red:#f87171;--radius:18px}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0}
+body{background:
+radial-gradient(1200px 600px at 80% -10%, #0e5c3c 0%, transparent 60%),
+radial-gradient(900px 500px at -10% 20%, #0b4a31 0%, transparent 55%),
+linear-gradient(180deg,#04170f 0%,#05231a 100%);
+background-attachment:fixed;color:var(--txt);
+font-family:'Cairo','Segoe UI',Tahoma,sans-serif;line-height:1.7;
+padding-bottom:86px;min-height:100vh}
+a{color:var(--green);text-decoration:none}
+.wrap{max-width:760px;margin:0 auto;padding:16px}
+header.top{position:sticky;top:0;z-index:20;background:rgba(4,23,15,.82);backdrop-filter:blur(12px);
+border-bottom:1px solid var(--line)}
+.top .wrap{display:flex;align-items:center;justify-content:space-between;padding:12px 16px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:800;font-size:19px;color:var(--mint)}
+.logo{width:34px;height:34px;border-radius:11px;background:linear-gradient(135deg,#34d399,#0f766e);
+display:grid;place-items:center;font-size:18px;box-shadow:0 6px 18px rgba(52,211,153,.35)}
+.card{background:linear-gradient(180deg,rgba(13,58,39,.92),rgba(9,40,27,.92));border:1px solid var(--line);
+border-radius:var(--radius);padding:16px;margin:14px 0;box-shadow:0 10px 30px rgba(0,0,0,.25)}
+.card h2,.card h3{margin:0 0 10px;color:var(--mint)}
+h1{font-size:24px;margin:10px 0 6px;color:#eafff6}
+.muted{color:var(--dim);font-size:14px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;border:0;cursor:pointer;
+background:linear-gradient(135deg,#34d399,#10b981);color:#03251a;font-weight:800;font-size:15px;
+padding:12px 18px;border-radius:14px;font-family:inherit;box-shadow:0 8px 22px rgba(16,185,129,.3)}
+.btn:active{transform:translateY(1px)}
+.btn.ghost{background:transparent;border:1px solid var(--line);color:var(--mint);box-shadow:none}
+.btn.sm{padding:7px 12px;font-size:13px;border-radius:11px}
+.btn.wide{width:100%}
+input,textarea,select{width:100%;background:#06251a;border:1px solid var(--line);color:var(--txt);
+padding:12px 14px;border-radius:13px;font-family:inherit;font-size:15px;margin:6px 0}
+input:focus,textarea:focus,select:focus{outline:2px solid rgba(52,211,153,.45);border-color:var(--green)}
+label{font-size:14px;color:var(--dim)}
+.bar{height:10px;border-radius:99px;background:#06251a;border:1px solid var(--line);overflow:hidden;margin:8px 0}
+.bar > i{display:block;height:100%;background:linear-gradient(90deg,#10b981,#6ee7b7);border-radius:99px;transition:width .6s ease}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+.stat{background:#072a1d;border:1px solid var(--line);border-radius:14px;padding:12px;text-align:center}
+.stat b{display:block;font-size:22px;color:var(--green)}
+.chip{display:inline-block;background:#072a1d;border:1px solid var(--line);color:var(--mint);
+border-radius:99px;padding:4px 12px;font-size:13px;margin:3px 3px 3px 0}
+.chip.ok{border-color:#10b981;color:#a7f3d0;background:rgba(16,185,129,.15)}
+.chip.todo{border-color:#3f6212;color:#d9f99d;background:rgba(63,98,18,.2)}
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 0;border-bottom:1px dashed var(--line)}
+.row:last-child{border-bottom:0}
+.err{background:rgba(248,113,113,.12);border:1px solid #7f1d1d;color:#fecaca;padding:10px 14px;border-radius:12px;margin:10px 0;font-size:14px}
+.ok{background:rgba(52,211,153,.12);border:1px solid #10b981;color:#d1fae5;padding:10px 14px;border-radius:12px;margin:10px 0;font-size:14px}
+nav.bottom{position:fixed;bottom:0;left:0;right:0;z-index:30;background:rgba(4,25,16,.95);
+backdrop-filter:blur(14px);border-top:1px solid var(--line)}
+nav.bottom .inner{max-width:760px;margin:0 auto;display:grid;grid-template-columns:repeat(5,1fr)}
+nav.bottom a{display:flex;flex-direction:column;align-items:center;gap:2px;padding:9px 2px;font-size:11px;color:var(--dim)}
+nav.bottom a.active{color:var(--green)}
+nav.bottom a .ic{font-size:19px;line-height:1}
+.fc{perspective:1000px;height:170px;cursor:pointer;margin:10px 0}
+.fc .in{position:relative;width:100%;height:100%;transition:transform .6s cubic-bezier(.4,.2,.2,1);transform-style:preserve-3d}
+.fc.flip .in{transform:rotateY(180deg)}
+.fc .f,.fc .b{position:absolute;inset:0;backface-visibility:hidden;border-radius:16px;padding:16px;
+display:flex;align-items:center;justify-content:center;text-align:center;font-size:16px;border:1px solid var(--line)}
+.fc .f{background:linear-gradient(160deg,#0d3a27,#082a1c);color:var(--mint);font-weight:700}
+.fc .b{background:linear-gradient(160deg,#10b981,#0f766e);color:#04231a;transform:rotateY(180deg);font-weight:600}
+.opt{display:block;width:100%;text-align:right;background:#072a1d;border:1px solid var(--line);color:var(--txt);
+padding:12px 14px;border-radius:13px;margin:8px 0;font-family:inherit;font-size:15px;cursor:pointer;transition:.2s}
+.opt:hover{border-color:var(--green)}
+.opt.right{background:rgba(16,185,129,.25);border-color:#34d399}
+.opt.wrong{background:rgba(248,113,113,.18);border-color:#f87171}
+.q{font-weight:800;margin:14px 0 4px;color:var(--mint)}
+#overlay{position:fixed;inset:0;background:rgba(3,18,12,.88);backdrop-filter:blur(6px);display:none;
+place-items:center;z-index:99;text-align:center;padding:24px}
+#overlay.on{display:grid}
+.spin{width:64px;height:64px;border-radius:50%;border:5px solid rgba(52,211,153,.2);border-top-color:#34d399;
+animation:sp 1s linear infinite;margin:0 auto 16px}
+@keyframes sp{to{transform:rotate(360deg)}}
+.hero{padding:26px 4px 6px}
+.hero h1{font-size:28px;line-height:1.35}
+.badge{display:inline-block;background:rgba(52,211,153,.14);border:1px solid #10b981;color:#a7f3d0;
+border-radius:99px;padding:5px 14px;font-size:13px;margin-bottom:10px}
+.feat{display:flex;gap:12px;align-items:flex-start;padding:10px 0}
+.feat .ic{font-size:22px}
+footer.ft{text-align:center;color:var(--dim);font-size:12px;padding:18px 0 6px}
+@media(max-width:420px){.hero h1{font-size:24px}.wrap{padding:12px}}
+"""
+
+JS = """
+function flip(el){el.classList.toggle('flip');}
+function gradeQuiz(root){
+  var opts=root.querySelectorAll('.opt'), done=0, right=0, total=0;
+  root.querySelectorAll('.qblock').forEach(function(block){
+    total++;
+    var ans=parseInt(block.dataset.answer,10);
+    block.querySelectorAll('.opt').forEach(function(o,i){
+      o.onclick=function(){
+        if(block.dataset.done)return;
+        block.dataset.done='1';
+        block.querySelectorAll('.opt').forEach(function(x,j){
+          if(j===ans)x.classList.add('right');
+        });
+        if(i!==ans){o.classList.add('wrong');}
+        var why=block.querySelector('.why'); if(why)why.style.display='block';
+        if(i===ans)right++;
+        done++;
+        var sc=document.getElementById('score');
+        if(sc)sc.textContent=right+' / '+total;
+        if(done===total){
+          var box=document.getElementById('scorebox');
+          if(box){box.style.display='block';}
+        }
+      };
+    });
+  });
+}
+function showLoad(msg){
+  var o=document.getElementById('overlay');
+  if(!o)return;
+  document.getElementById('loadmsg').textContent=msg||'بيفكر...';
+  o.classList.add('on');
+  var t0=Date.now();
+  setInterval(function(){
+    var el=document.getElementById('loadtime');
+    if(el)el.textContent=Math.round((Date.now()-t0)/1000)+' ثانية';
+  },500);
+}
+"""
+
+def esc(x):
+    return html.escape(str(x if x is not None else ""))
+
+NAV = [("home", "/home", "الرئيسية", "🏠"), ("study", "/study", "المذاكرة", "📚"),
+       ("mode", "/study-mode", "وضع المذاكرة", "🧠"), ("box", "/box", "الصندوق", "📦"),
+       ("profile", "/profile", "بروفايلي", "👤")]
+
+def base(title, body, active="", logged=True):
+    nav = ""
+    if logged:
+        nav = "<nav class='bottom'><div class='inner'>" + "".join(
+            "<a href='%s' class='%s'><span class='ic'>%s</span>%s</a>" % (h, "active" if k == active else "", ic, n)
+            for k, h, n, ic in NAV) + "</div></nav>"
+    head = ("<header class='top'><div class='wrap'><div class='brand'><span class='logo'>🌿</span>"
+            "<span>دراسة AI</span></div>" + ("<a class='btn ghost sm' href='/logout'>خروج</a>" if logged else "") +
+            "</div></header>")
+    return ("<!doctype html><html lang='ar' dir='rtl'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1'>"
+            "<title>" + esc(title) + " · دراسة AI</title>"
+            "<link rel='preconnect' href='https://fonts.googleapis.com'>"
+            "<link href='https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;800&display=swap' rel='stylesheet'>"
+            "<style>" + CSS + "</style></head><body>" + head +
+            "<div class='wrap'>" + body + "</div>" + nav +
+            "<div id='overlay'><div><div class='spin'></div><p id='loadmsg'>بيفكر...</p>"
+            "<p class='muted'><span id='loadtime'>0</span> · أول طلب في النسخة المجانية بياخد وقت أطول</p></div></div>"
+            "<script>" + JS + "</script></body></html>")
+
+def landing_page():
+    body = """
+<div class='hero'>
+  <span class='badge'>🌿 مشروع مدرسي · مذاكرة بالذكاء الاصطناعي</span>
+  <h1>ذاكر صح، مش أكتر.<br>ارفع الملف، والـ AI يعمل لك مذاكرة.</h1>
+  <p class='muted'>موقع بيجمع مذاكرتك في مكان واحد: تقدمك، موادك، وصندوق ترفع فيه أي ملف
+  والذكاء الاصطناعي يطلعلك منه فلاش كاردز وكويز وتلخيص، ووضع مذاكرة يسألك ويصحح لك.</p>
+</div>
+<div class='card'>
+  <h3>إيه اللي هتلاقيه جوه؟</h3>
+  <div class='feat'><span class='ic'>📦</span><div><b>الصندوق</b><div class='muted'>ارفع PDF أو Word أو Excel، وAI يقراه ويعمل منه بطاقات وكويز وتلخيص.</div></div></div>
+  <div class='feat'><span class='ic'>🧠</span><div><b>وضع المذاكرة</b><div class='muted'>يسألك سؤال في الدرس اللي خلصته. صح؟ كمّل. غلط؟ يشرحلك الجزء ده تاني.</div></div></div>
+  <div class='feat'><span class='ic'>📚</span><div><b>صفحة المذاكرة</b><div class='muted'>المواد اللي ذاكرتها واللي لسه وراك، ونسبة تقدمك.</div></div></div>
+  <div class='feat'><span class='ic'>👤</span><div><b>البروفايل</b><div class='muted'>إيميلك ويوزرنيمك وسيرتيفيكيشنز إنجازاتك.</div></div></div>
+</div>
+<div class='card'>
+  <a class='btn wide' href='/signup'>اعمل حساب جديد</a>
+  <div style='height:10px'></div>
+  <a class='btn ghost wide' href='/login'>عندي حساب بالفعل</a>
+</div>
+<footer class='ft'>اتعمل بـ Flask + HTML/CSS/JS + Gemini · مشروع مدرسي</footer>
+"""
+    return base("أهلاً", body, logged=False)
+
+def auth_page(kind, err=""):
+    if kind == "signup":
+        title = "حساب جديد"
+        fields = ("<label>اسم المستخدم</label><input name='username' required minlength='3' placeholder='مثلاً zizo'>"
+                  "<label>الإيميل</label><input name='email' type='email' required placeholder='you@example.com'>"
+                  "<label>كلمة السر</label><input name='password' type='password' required minlength='6'>")
+        action, btn, foot = "/signup", "سجّل وابدأ", "عندك حساب؟ <a href='/login'>دخول</a>"
+    else:
+        title = "تسجيل الدخول"
+        fields = ("<label>اسم المستخدم أو الإيميل</label><input name='who' required>"
+                  "<label>كلمة السر</label><input name='password' type='password' required>")
+        action, btn, foot = "/login", "دخول", "معندكش حساب؟ <a href='/signup'>سجّل</a>"
+    e = "<div class='err'>" + esc(err) + "</div>" if err else ""
+    body = ("<div class='hero'><h1>" + title + "</h1><p class='muted'>دراسة AI · مذاكرتك في مكان واحد</p></div>"
+            "<div class='card'>" + e + "<form method='post' action='" + action + "'>" + fields +
+            "<div style='height:14px'></div><button class='btn wide'>" + btn + "</button></form>"
+            "<p class='muted' style='text-align:center;margin-top:14px'>" + foot + "</p></div>")
+    return base(title, body, logged=False)
+
+def home_page(u, done, total, pct, subs, mats, nextl):
+    name = esc(u["username"])
+    mode = "مفتوح" if u["study_mode"] else "مقفول"
+    chips = "".join("<span class='chip'>%s</span>" % esc(s["name"]) for s in subs[:8])
+    nxt = "".join("<div class='row'><span>%s</span><span class='chip todo'>%s</span></div>" % (esc(x["title"]), esc(x["name"])) for x in nextl) or "<p class='muted'>مفيش دروس متبقية 👏</p>"
+    mat = "".join("<div class='row'><a href='/box/%d'>%s</a><span class='muted'>%s</span></div>" % (m["id"], esc(m["filename"]), esc(m["engine"])) for m in mats) or "<p class='muted'>لسه مرفعتش ملفات.</p>"
+    body = f"""
+<div class='hero'><h1>أهلاً يا {name} 🌿</h1>
+<p class='muted'>ده ملخص مذاكرتك النهاردة. كل حاجة بتتحدّث لوحدها.</p></div>
+<div class='card'>
+  <h3>تقدمك</h3>
+  <div class='grid'>
+    <div class='stat'><b>{pct}%</b><span class='muted'>نسبة الإنجاز</span></div>
+    <div class='stat'><b>{done}/{total}</b><span class='muted'>دروس خلصتها</span></div>
+    <div class='stat'><b>{mode}</b><span class='muted'>وضع المذاكرة</span></div>
+  </div>
+  <div class='bar'><i style='width:{pct}%'></i></div>
+  <form method='post' action='/study-mode/toggle'><input type='hidden' name='back' value='/home'>
+    <button class='btn {'ghost' if u['study_mode'] else ''} wide'>{'اقفل وضع المذاكرة' if u['study_mode'] else 'شغّل وضع المذاكرة'}</button>
+  </form>
+</div>
+<div class='card'><h3>اللي جاي عليك</h3>{nxt}
+  <div style='height:10px'></div><a class='btn ghost sm' href='/study'>افتح صفحة المذاكرة</a></div>
+<div class='card'><h3>آخر ملفاتك</h3>{mat}
+  <div style='height:10px'></div><a class='btn ghost sm' href='/box'>افتح الصندوق</a></div>
+<div class='card'><h3>موادك</h3>{chips}</div>
+"""
+    return base("الرئيسية", body, "home")
+
+def study_page(u, data, done, total):
+    pct = int(done * 100 / total) if total else 0
+    blocks = ""
+    for d in data:
+        s = d["s"]
+        ls = "".join(
+            "<div class='row'><span style='{'text-decoration:line-through;opacity:.6' if l['status']=='done' else ''}'>"
+            + esc(l["title"]) + "</span><span style='display:flex;gap:6px'>"
+            "<form method='post' action='/study/lesson/%d/toggle' style='margin:0'><input type='hidden' name='back' value='/study'>"
+            "<button class='btn sm %s'>%s</button></form>"
+            "<form method='post' action='/study/lesson/%d/delete' style='margin:0'>"
+            "<button class='btn ghost sm'>حذف</button></form></span></div>"
+            % (l["id"], "ghost" if l["status"] == "done" else "", "رجعها" if l["status"] == "done" else "خلصتها", l["id"])
+            for l in d["lessons"]) or "<p class='muted'>مفيش دروس في المادة دي، ضيف درس.</p>"
+        blocks += ("<div class='card'><div class='row'><h3 style='margin:0'>" + esc(s["name"]) + "</h3>"
+                   "<span class='chip ok'>" + str(d["done"]) + "/" + str(d["total"]) + "</span></div>"
+                   "<div class='bar'><i style='width:" + str(d["pct"]) + "%'></i></div>" + ls +
+                   "<form method='post' action='/study/lesson' style='margin-top:10px'>"
+                   "<input type='hidden' name='subject_id' value='" + str(s["id"]) + "'>"
+                   "<input name='title' placeholder='اسم درس جديد' required>"
+                   "<button class='btn sm'>+ ضيف درس</button></form>"
+                   "<form method='post' action='/study/subject/" + str(s["id"]) + "/delete' style='margin-top:6px'>"
+                   "<button class='btn ghost sm'>حذف المادة</button></form></div>")
+    body = f"""
+<div class='hero'><h1>صفحة المذاكرة</h1>
+<p class='muted'>ذاكرت {done} درس من {total} · {pct}% خلصت</p></div>
+<div class='card'><div class='bar'><i style='width:{pct}%'></i></div>
+<a class='btn ghost sm' href='/plan'>🗓️ نظّم وقت مذاكرتك</a></div>
+{blocks}
+<div class='card'><h3>ضيف مادة</h3>
+<form method='post' action='/study/subject'><input name='name' placeholder='اسم المادة' required>
+<button class='btn sm'>+ ضيف مادة</button></form></div>
+"""
+    return base("المذاكرة", body, "study")
+
+def box_page(u, mats, err):
+    msgs = {"nofile": "اختار ملف الأول.", "extract": "الملف ده مش قادر أقراه. جرّب PDF أو Word أو Excel أو TXT.",
+            "empty": "الملف مفيهوش نص كفاية (يمكن يكون صور بس)."}
+    e = "<div class='err'>" + esc(msgs.get(err, "")) + "</div>" if err in msgs else ""
+    rows = "".join("<div class='row'><a href='/box/%d'>📄 %s</a><span class='muted'>%s</span></div>"
+                   % (m["id"], esc(m["filename"]), "AI" if m["engine"] == "ai" else "محلي") for m in mats) or "<p class='muted'>لسه مفيش ملفات. ارفع أول ملف.</p>"
+    body = f"""
+<div class='hero'><h1>الصندوق 📦</h1>
+<p class='muted'>ارفع ملف الدراسة، والذكاء الاصطناعي يقراه ويعمل لك فلاش كاردز + كويز + تلخيص.</p></div>
+{e}
+<div class='card'><h3>ارفع ملف</h3>
+<form method='post' action='/box/upload' enctype='multipart/form-data' onsubmit="showLoad('بقرا الملف وبيعمل المذاكرة...')">
+  <input type='file' name='file' accept='.pdf,.docx,.xlsx,.xlsm,.txt' required>
+  <p class='muted'>PDF · Word · Excel · TXT — أقصى حجم 12 ميجا</p>
+  <button class='btn wide'>⚡ اعمل مذاكرة من الملف</button>
+</form></div>
+<div class='card'><h3>ملفاتك ({len(mats)})</h3>{rows}</div>
+"""
+    return base("الصندوق", body, "box")
+
+def material_page(u, m, cards, quiz):
+    fc = "".join("<div class='fc' onclick='flip(this)'><div class='in'>"
+                 "<div class='f'>%s</div><div class='b'>%s</div></div></div>" % (esc(c.get("front", "")), esc(c.get("back", "")))
+                 for c in cards)
+    qs = ""
+    for i, q in enumerate(quiz):
+        opts = "".join("<button type='button' class='opt'>%s</button>" % esc(o) for o in q.get("options", []))
+        qs += ("<div class='qblock' data-answer='%d'><p class='q'>%d) %s</p>%s"
+               "<div class='why' style='display:none' class='muted'>💡 %s</div></div>"
+               % (q.get("answer", 0), i + 1, esc(q.get("q", "")), opts, esc(q.get("why", ""))))
+    body = f"""
+<div class='hero'><h1>📄 {esc(m['filename'])}</h1>
+<p class='muted'>{'AI' if m['engine']=='ai' else 'مُلخّص محلي'} · {len(cards)} كارت · {len(quiz)} سؤال</p></div>
+<div class='card'><h3>التلخيص</h3><p>{esc(m['summary'])}</p></div>
+<div class='card'><h3>فلاش كاردز ({len(cards)})</h3><p class='muted'>دوس على الكارت يقلب.</p>{fc}</div>
+<div class='card'><h3>كويز ({len(quiz)})</h3>
+  <p class='muted'>اختر الإجابة وهتلاقي التصحيح فوراً. النتيجة: <b id='score'>0 / {len(quiz)}</b></p>
+  <div id='quiz'>{qs}</div>
+  <div id='scorebox' style='display:none' class='ok'>خلصت الكويز 🎉 شوف النتيجة فوق.</div>
+</div>
+<div class='card'><a class='btn ghost wide' href='/box'>رجوع للصندوق</a></div>
+<script>gradeQuiz(document.getElementById('quiz'));</script>
+"""
+    return base("مادة", body, "box")
+
+def mode_page(u, lessons, rnd, result):
+    opts = "".join("<option value='%d'>%s — %s</option>" % (l["id"], esc(l["subject"]), esc(l["title"])) for l in lessons)
+    stage = ""
+    if rnd:
+        stage = ("<div class='card'><h3>السؤال</h3><p style='font-size:17px'>" + esc(rnd["question"]) + "</p>")
+        if result:
+            res = result["res"]
+            if res["correct"]:
+                stage += ("<div class='ok'><b>✅ صح!</b> " + esc(res["feedback"]) +
+                          "<br><span class='muted'>الدرس اتسجل إنه خلص. كمّل للجزء اللي بعده.</span></div>"
+                          "<a class='btn wide' href='/study-mode'>السؤال اللي بعده ➜</a>")
+            else:
+                stage += ("<div class='err'><b>❌ مش دقيق.</b> " + esc(res["feedback"]) + "</div>"
+                          "<div class='card' style='background:rgba(16,185,129,.08)'><h3>تعالى نشرحها تاني</h3><p>"
+                          + esc(res["explain"]) + "</p></div>")
+        if not (result and result["res"]["correct"]):
+            stage += ("<form method='post' action='/study-mode/answer' onsubmit=\"showLoad('بيصحح إجابتك...')\">"
+                      "<input type='hidden' name='round_id' value='" + str(rnd["id"]) + "'>"
+                      "<textarea name='answer' rows='4' placeholder='اكتب إجابتك بكلامك...' required></textarea>"
+                      "<button class='btn wide'>ابعت الإجابة</button></form>")
+        stage += "</div>"
+    body = f"""
+<div class='hero'><h1>وضع المذاكرة 🧠</h1>
+<p class='muted'>قول وصلت لفين، والـ AI يسألك ويتابع معاك.</p></div>
+<div class='card'><h3>اختار الدرس اللي خلصته</h3>
+<form method='post' action='/study-mode/start' onsubmit="showLoad('بيجهّز سؤال...')">
+  <select name='lesson_id' required><option value=''>— اختار درس —</option>{opts}</select>
+  <button class='btn wide'>اسألني فيه</button>
+</form></div>
+{stage}
+"""
+    return base("وضع المذاكرة", body, "mode")
+
+def plan_page(u, rows, subs):
+    chips = "".join("<span class='chip'>%s</span>" % esc(s["name"]) for s in subs)
+    items = "".join("<div class='row'><span>%s <span class='muted'>· %s · %d د</span></span>"
+                    "<span style='display:flex;gap:6px'>"
+                    "<form method='post' action='/plan/%d/toggle' style='margin:0'><button class='btn sm %s'>%s</button></form>"
+                    "<form method='post' action='/plan/%d/delete' style='margin:0'><button class='btn ghost sm'>حذف</button></form>"
+                    "</span></div>" % (esc(r["subject"]), esc(r["start_time"] or r["day"]), r["minutes"], r["id"],
+                                       "ghost" if r["done"] else "", "خلص" if r["done"] else "ابدأ", r["id"])
+                    for r in rows) or "<p class='muted'>مفيش جلسات لسه.</p>"
+    body = f"""
+<div class='hero'><h1>تنظيم وقت المذاكرة 🗓️</h1>
+<p class='muted'>قسّم مذاكرتك لجلسات صغيرة، وعلّم على اللي خلصته.</p></div>
+<div class='card'><h3>جلساتك</h3>{items}</div>
+<div class='card'><h3>ضيف جلسة</h3>
+<form method='post' action='/plan/add'>
+  <label>المادة</label><input name='subject' list='subs' required placeholder='رياضيات'>
+  <datalist id='subs'>{chips}</datalist>
+  <label>اليوم</label><input name='day' type='date' required>
+  <label>الساعة</label><input name='start_time' type='time'>
+  <label>المدة بالدقايق</label><input name='minutes' type='number' value='30' min='5' max='300'>
+  <button class='btn wide'>+ ضيف جلسة</button>
+</form></div>
+"""
+    return base("تنظيم الوقت", body, "study")
+
+def profile_page(u, certs, done, total, nmats):
+    cl = "".join("<div class='row'><span>🏅 <b>%s</b> <span class='muted'>%s %s</span></span>"
+                 "<form method='post' action='/profile/cert/%d/delete' style='margin:0'><button class='btn ghost sm'>حذف</button></form></div>"
+                 % (esc(c["title"]), esc(c["issuer"] or ""), esc(c["year"] or ""), c["id"]) for c in certs) or "<p class='muted'>مفيش سيرتيفيكيشنز لسه. ضيف أول واحد.</p>"
+    body = f"""
+<div class='hero'><h1>بروفايلي 👤</h1></div>
+<div class='card'>
+  <div class='row'><span class='muted'>اسم المستخدم</span><b>{esc(u['username'])}</b></div>
+  <div class='row'><span class='muted'>الإيميل</span><b>{esc(u['email'])}</b></div>
+  <div class='row'><span class='muted'>تاريخ الانضمام</span><b>{esc((u['created_at'] or '')[:10])}</b></div>
+</div>
+<div class='card'><h3>إحصائياتي</h3>
+  <div class='grid'>
+    <div class='stat'><b>{done}/{total}</b><span class='muted'>دروس خلصتها</span></div>
+    <div class='stat'><b>{nmats}</b><span class='muted'>ملفات في الصندوق</span></div>
+    <div class='stat'><b>{len(certs)}</b><span class='muted'>سيرتيفيكيشنز</span></div>
+  </div>
+</div>
+<div class='card'><h3>السيرتيفيكيشنز</h3>{cl}
+  <form method='post' action='/profile/cert' style='margin-top:10px'>
+    <input name='title' placeholder='اسم الشهادة' required>
+    <input name='issuer' placeholder='الجهة (اختياري)'>
+    <input name='year' placeholder='السنة (اختياري)'>
+    <button class='btn sm'>+ ضيف شهادة</button>
+  </form>
+</div>
+"""
+    return base("بروفايلي", body, "profile")
