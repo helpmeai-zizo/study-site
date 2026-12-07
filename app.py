@@ -631,7 +631,7 @@ def del_cert(cid):
 # ---------------- api ----------------
 @app.route("/api/health")
 def health():
-    out = {"ok": True, "db": False, "ai": "none"}
+    out = {"ok": True, "db": False, "engine": "postgres" if PG else "sqlite", "ai": "none"}
     try:
         sql("SELECT 1 AS x", one=True)
         out["db"] = True
