@@ -104,12 +104,19 @@ def add_cols():
         have = set()
     for tbl, col, typ in [("materials", "added_subject", "TEXT"), ("materials", "added_lessons", "TEXT"),
                           ("materials", "status", "TEXT"), ("materials", "note", "TEXT"),
-                          ("materials", "extra", "TEXT")]:
+                          ("materials", "extra", "TEXT"), ("users", "full_name", "TEXT")]:
         if col in have:
             continue
         try:
             sql("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, col, typ), write=True)
             print("added column", tbl, col)
+            if (tbl, col) == ("users", "full_name"):
+                try:
+                    sql("UPDATE users SET full_name = ? WHERE full_name IS NULL OR full_name = ''",
+                        ("مازن عمر علي أحمد",), write=True)
+                    print("backfilled full_name")
+                except Exception as e:
+                    print("backfill failed:", e)
         except Exception as e:
             print("alter failed:", col, e)
 
@@ -1003,6 +1010,14 @@ def profile():
     nmats = sql("SELECT COUNT(*) AS c FROM materials WHERE user_id = ?", (u["id"],), one=True)["c"]
     return profile_page(u, certs, done, total, int(nmats or 0))
 
+@app.route("/profile/name", methods=["POST"])
+@login_required
+def save_name():
+    u = current_user()
+    nm = (request.form.get("full_name") or "").strip()[:80]
+    sql("UPDATE users SET full_name = ? WHERE id = ?", (nm, u["id"]), write=True)
+    return redirect("/profile")
+
 @app.route("/profile/cert", methods=["POST"])
 @login_required
 def add_cert():
@@ -1118,7 +1133,7 @@ CERT_JS = """
 
 def certificate_page(u, subject, done, total, pct):
     today = date.today().isoformat()
-    data = ("<div id='certdata' data-name='" + esc(u["username"]) + "' data-subject='" + esc(subject) +
+    data = ("<div id='certdata' data-name='" + esc(u.get("full_name") or u["username"]) + "' data-subject='" + esc(subject) +
             "' data-pct='" + str(pct) + "' data-done='" + str(done) + "' data-total='" + str(total) +
             "' data-date='" + today + "' style='display:none'></div>")
     body = ("<div class='hero'><h1>شهادة إنجاز 🏅</h1>"
@@ -1246,6 +1261,8 @@ label{font-size:13.5px;color:var(--dim);font-weight:600;display:block;margin-top
 .bar > i{display:block;height:100%;border-radius:99px;
   background:linear-gradient(90deg,var(--green-2),var(--green));box-shadow:0 0 16px rgba(62,224,166,.55);transition:width .7s cubic-bezier(.2,.8,.2,1)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:12px;margin:6px 0}
+.grid3{grid-template-columns:repeat(3,1fr);gap:10px}
+@media(max-width:420px){.grid3{grid-template-columns:repeat(3,1fr);gap:8px}.grid3 .stat b{font-size:19px}}
 .stat{background:linear-gradient(180deg,#0a3325,#072a1e);border:1px solid var(--line);border-radius:var(--r);
   padding:16px 12px;text-align:center;box-shadow:inset 0 1px 0 rgba(255,255,255,.04)}
 .stat b{display:block;font-size:26px;line-height:1.2;color:var(--green);font-weight:800;font-variant-numeric:tabular-nums}
@@ -1490,7 +1507,7 @@ def home_page(u, done, total, pct, subs, mats, nextl, hw=None):
     name = esc(u["username"])
     mode = "مفتوح" if u["study_mode"] else "مقفول"
     chips = "".join("<span class='chip'>%s</span>" % esc(s["name"]) for s in subs[:8])
-    nxt = "".join("<div class='row'><span>%s</span><span class='chip todo'>%s</span></div>" % (esc(x["title"]), esc(x["name"])) for x in nextl) or "<p class='muted'>مفيش دروس متبقية 👏</p>"
+    nxt = "".join("<div class='row' style='padding:9px 2px'><span>%s</span><span class='chip todo'>%s</span></div>" % (esc(x["title"]), esc(x["name"])) for x in nextl) or "<p class='muted'>مفيش دروس متبقية 👏</p>"
     mat = "".join("<div class='row'><a href='/box/%d'>%s</a><span class='muted'>%s</span></div>" % (m["id"], esc(m["filename"]), esc(m["engine"])) for m in mats) or "<p class='muted'>لسه مرفعتش ملفات.</p>"
     hwrows = ""
     today = date.today()
@@ -1506,11 +1523,11 @@ def home_page(u, done, total, pct, subs, mats, nextl, hw=None):
     if not hwrows:
         hwrows = "<p class='muted'>مفيش واجبات مستحقة 👌</p>"
     body = f"""
-<div class='hero'><h1>أهلاً يا {name} 🌿</h1>
+<div class='hero'><h1>أهلاً يا {name}</h1>
 <p class='muted'>ده ملخص مذاكرتك النهاردة. كل حاجة بتتحدّث لوحدها.</p></div>
 <div class='card'>
   <h3>تقدمك</h3>
-  <div class='grid'>
+  <div class='grid grid3'>
     <div class='stat'><b>{pct}%</b><span class='muted'>نسبة الإنجاز</span></div>
     <div class='stat'><b>{done}/{total}</b><span class='muted'>دروس خلصتها</span></div>
     <div class='stat'><b>{mode}</b><span class='muted'>وضع المذاكرة</span></div>
@@ -1825,6 +1842,11 @@ def profile_page(u, certs, done, total, nmats):
     body = f"""
 <div class='hero'><h1>بروفايلي 👤</h1></div>
 <div class='card'>
+  <div class='row'><span class='muted'>الاسم الكامل</span><b>{esc(u.get('full_name') or '—')}</b></div>
+  <form method='post' action='/profile/name' style='margin:8px 0 14px'>
+    <input name='full_name' placeholder='اكتب اسمك الكامل زي ما تحب يطلع على الشهادة' value='{esc(u.get("full_name") or "")}' maxlength='80'>
+    <button class='btn sm'>حفظ الاسم</button>
+  </form>
   <div class='row'><span class='muted'>اسم المستخدم</span><b>{esc(u['username'])}</b></div>
   <div class='row'><span class='muted'>الإيميل</span><b>{esc(u['email'])}</b></div>
   <div class='row'><span class='muted'>تاريخ الانضمام</span><b>{esc((u['created_at'] or '')[:10])}</b></div>
