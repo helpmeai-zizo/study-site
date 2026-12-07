@@ -1091,7 +1091,6 @@ body{
     radial-gradient(760px 480px at -10% 12%, rgba(13,138,99,.28), transparent 58%),
     radial-gradient(600px 400px at 50% 110%, rgba(18,185,129,.14), transparent 60%),
     linear-gradient(180deg,var(--bg-0),#02120c 60%,#031a12);
-  background-attachment:fixed;
 }
 a{color:var(--green);text-decoration:none}
 h1,h2,h3{line-height:1.35;letter-spacing:-.2px}
@@ -1330,7 +1329,7 @@ def base(title, body, active="", logged=True):
             else "<a class='btn ghost sm' href='/about'>عن المشروع</a>") +
             "</div></header>")
     return ("<!doctype html><html lang='ar' dir='rtl'><head><meta charset='utf-8'>"
-            "<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
             "<title>" + esc(title) + " · دراسة AI</title>"
             "<link rel='preconnect' href='https://fonts.googleapis.com'>"
             "<link href='https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;800&display=swap' rel='stylesheet'>"
