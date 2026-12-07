@@ -103,7 +103,8 @@ def add_cols():
         print("column check failed:", e)
         have = set()
     for tbl, col, typ in [("materials", "added_subject", "TEXT"), ("materials", "added_lessons", "TEXT"),
-                          ("materials", "status", "TEXT"), ("materials", "note", "TEXT")]:
+                          ("materials", "status", "TEXT"), ("materials", "note", "TEXT"),
+                          ("materials", "extra", "TEXT")]:
         if col in have:
             continue
         try:
@@ -273,7 +274,7 @@ VISION_PROMPT = (
     "<<<صفحة 1>>>\nالنص...\n<<<صفحة 2>>>\nالنص...\n"
     "اكتب النص زي ما هو بالعربي، من غير أي تعليق أو وصف للصورة أو مقدمات.\n"
     "لو فيه جدول اكتب صفوفه، ولو فيه رسم توضيحي اكتب اللي مكتوب جواه.\n"
-    "مهم: انسخ كل كلام الصفحة، مش تلخيص."
+    "مهم: انسخ كل كلام الصفحة، مش تلخيص. لو نفس الجملة متكررة كذا مرة، اكتبها مرة واحدة وقول (الجملة دي متكررة في الصفحة)."
 )
 
 def vision_pdf_text(blob, page_idxs, notes):
@@ -377,18 +378,23 @@ def local_material(text):
 def make_material(text, filename):
     text = clean(text)[:16000]
     prompt = (
-        "أنت مدرّس مصري بسيط وواضح. عندك محتوى ملف دراسي اسمه: " + filename + "\n"
-        "لخّصه واعمل منه مواد مذاكرة بالعربي المصري.\n"
+        "أنت مدرّس مصري بسيط. تحت فيه نص مستخرج من ملف دراسي اسمه: " + filename + "\n"
+        "قاعدة صارمة ومهمة: التلخيص والكروت والكويز لازم يكونوا من النص اللي تحت بس. "
+        "ممنوع تماماً تضيف أي معلومة من معرفتك العامة، ولا تكمل النص من عندك. "
+        "لو النص قصير أو مكرر، ابقى قصير قدّ النص وقول إن الملف ناقص أو مكرر.\n"
         "رجّع JSON فقط بالمفاتيح دي:\n"
-        '{"summary": "ملخص 6-10 جمل", "points": ["5-8 نقاط مهمة"], '
-        '"cards": [{"front": "سؤال/مصطلح", "back": "الإجابة"}], '
-        '"quiz": [{"q": "سؤال", "options": ["أ","ب","ج","د"], "answer": 0, "why": "سبب مختصر"}]}\n'
-        "اعمل 10-14 كارت و6-8 أسئلة كويز، كلها من المحتوى نفسه. الإجابة الصح في الكويز لازم تكون موجودة في options.\n\n"
-        "المحتوى:\n" + text
+        '{"summary": "ملخص من النص نفسه", "points": ["نقاط من النص"], '
+        '"cards": [{"front": "سؤال", "back": "الإجابة من النص"}], '
+        '"quiz": [{"q": "سؤال", "options": ["أ","ب","ج","د"], "answer": 0, "why": "من النص"}], '
+        '"extra": ["معلومة مفيدة عن الموضوع من معرفتك العامة، مش موجودة في النص"]}\n'
+        "قواعد: التلخيص من 3 لـ8 جمل، وكل جملة فيها حاجة من النص. "
+        "الكروت والكويز من النص بس، ولو النص مايكفيش لـ10 كروت اعمل أقل، ولو مايكفيش لسؤال واحد سيب الكويز فاضي. "
+        "extra: من 0 لـ3 معلومات عامة بس، وهتتعرض في قسم منفصل اسمه (مش في الملف).\n\n"
+        "النص:\n" + text
     )
     out = ai_chat([{"role": "user", "content": prompt}], json_mode=True, max_tokens=2600)
     data = parse_json(out)
-    if not data or not data.get("cards") or not data.get("quiz"):
+    if not data or not (data.get("cards") or data.get("summary")):
         return local_material(text), "local"
     data.setdefault("summary", "")
     data.setdefault("points", [])
@@ -688,9 +694,10 @@ def process_material(uid, mid, path, filename):
             except Exception as e:
                 print("topics failed:", e)
             sql("UPDATE materials SET pages = ?, summary = ?, cards = ?, quiz = ?, engine = ?, "
-                "added_subject = ?, added_lessons = ?, note = ?, status = 'ready' WHERE id = ?",
+                "added_subject = ?, added_lessons = ?, note = ?, extra = ?, status = 'ready' WHERE id = ?",
                 (pages, data.get("summary", ""), json.dumps(data.get("cards", []), ensure_ascii=False),
-                 json.dumps(data.get("quiz", []), ensure_ascii=False), engine, added_subject, added_lessons, note, mid), write=True)
+                 json.dumps(data.get("quiz", []), ensure_ascii=False), engine, added_subject, added_lessons, note,
+                 json.dumps(data.get("extra", []), ensure_ascii=False), mid), write=True)
         except Exception as e:
             print("process failed:", e)
             try:
@@ -1133,7 +1140,7 @@ def too_big(e):
 
 @app.route("/api/health")
 def health():
-    out = {"ok": True, "db": False, "engine": "postgres" if PG else "sqlite", "ai": "none", "vision": VISION_MAX_PAGES}
+    out = {"ok": True, "db": False, "engine": "postgres" if PG else "sqlite", "ai": "none", "vision": VISION_MAX_PAGES, "grounded": True}
     try:
         sql("SELECT 1 AS x", one=True)
         out["db"] = True
@@ -1626,12 +1633,22 @@ def material_page(u, m, cards, quiz):
     nline = ""
     if m.get("note"):
         nline = "<div class='card'><h3>ملاحظة على الملف</h3><p class='muted'>" + esc(m["note"]) + "</p></div>"
+    extra = ""
+    try:
+        ex = json.loads(m.get("extra") or "[]")
+    except Exception:
+        ex = []
+    if ex:
+        extra = ("<div class='card' style='border-color:#7c5a1e'><h3>💡 مش في الملف</h3>"
+                 "<p class='muted'>المعلومات دي من معرفة عامة، مش من الملف اللي رفعته:</p><ul>"
+                 + "".join("<li>" + esc(x) + "</li>" for x in ex) + "</ul></div>")
     body = f"""
 <div class='hero'><h1>📄 {esc(m['filename'])}</h1>
 <p class='muted'>{'AI' if m['engine']=='ai' else 'مُلخّص محلي'} · {len(cards)} كارت · {len(quiz)} سؤال</p></div>
 {added}
 {nline}
 <div class='card'><h3>التلخيص</h3><p>{esc(m['summary'])}</p></div>
+{extra}
 <div class='card'><h3>فلاش كاردز ({len(cards)})</h3><p class='muted'>دوس على الكارت يقلب.</p>{fc}</div>
 <div class='card'><h3>كويز ({len(quiz)})</h3>
   <p class='muted'>اختر الإجابة وهتلاقي التصحيح فوراً. النتيجة: <b id='score'>0 / {len(quiz)}</b></p>
