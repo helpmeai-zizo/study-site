@@ -54,7 +54,14 @@ def _close_db(exc):
 def sql(q, args=(), one=False, write=False):
     q2 = q.replace("?", "%s") if PG else q
     cur = db().cursor()
-    cur.execute(q2, args)
+    try:
+        cur.execute(q2, args)
+    except Exception:
+        try:
+            db().rollback()
+        except Exception:
+            pass
+        raise
     if write:
         db().commit()
         return cur
@@ -85,12 +92,25 @@ def statements(pk):
 SCHEMA = statements(PK)
 
 def add_cols():
+    try:
+        if PG:
+            rows = sql("SELECT column_name FROM information_schema.columns "
+                       "WHERE table_schema = 'study' AND table_name = 'materials'")
+            have = set(r["column_name"] for r in rows)
+        else:
+            have = set(r["name"] for r in sql("PRAGMA table_info(materials)"))
+    except Exception as e:
+        print("column check failed:", e)
+        have = set()
     for tbl, col, typ in [("materials", "added_subject", "TEXT"), ("materials", "added_lessons", "TEXT"),
                           ("materials", "status", "TEXT")]:
+        if col in have:
+            continue
         try:
             sql("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, col, typ), write=True)
-        except Exception:
-            pass
+            print("added column", tbl, col)
+        except Exception as e:
+            print("alter failed:", col, e)
 
 def init_db():
     if PG:
