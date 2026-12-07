@@ -3,6 +3,15 @@
 import os, io, json, re, html, hashlib, secrets, sqlite3, threading, uuid
 import urllib.request
 from datetime import datetime, date, timedelta
+
+
+def cairo_today():
+    """Today's date in the student's own timezone (Africa/Cairo), not the server's UTC day."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Africa/Cairo")).date()
+    except Exception:
+        return date.today()
 from flask import Flask, request, redirect, session, g, jsonify, abort
 
 DB_URL = (os.environ.get("DATABASE_URL") or "").strip()
@@ -528,7 +537,7 @@ def mode_stats(uid):
     days = [r["d"] for r in sql("SELECT DISTINCT substr(created_at, 1, 10) AS d FROM checks "
                                 "WHERE user_id = ? ORDER BY d DESC", (uid,))]
     streak = 0
-    d = date.today()
+    d = cairo_today()
     if days and days[0] != d.isoformat():
         d = d - timedelta(days=1)
     for x in days:
@@ -956,7 +965,8 @@ def certificate(sid):
     done = sum(1 for l in ls if l["status"] == "done")
     total = len(ls)
     pct = int(done * 100 / total) if total else 0
-    return certificate_page(u, s["name"], done, total, pct)
+    done_all, total_all = progress(u["id"])
+    return certificate_page(u, s["name"], done, total, pct, done_all, total_all)
 
 # ---------------- routes: plan ----------------
 @app.route("/plan")
@@ -1116,14 +1126,15 @@ CERT_JS = """
     ctx.fillStyle='#34d399'; ctx.font='bold 64px Cairo, sans-serif';
     ctx.fillText(d.dataset.name, W/2, 425);
     ctx.fillStyle='#eafff6'; ctx.font='34px Cairo, sans-serif';
-    ctx.fillText('أتمّ ' + d.dataset.pct + '% من مادة ' + d.dataset.subject, W/2, 510);
+    ctx.fillText('أتمّ ' + d.dataset.pct + '% من مادة ' + d.dataset.subject, W/2, 495);
     ctx.fillStyle='#8fbfa9'; ctx.font='26px Cairo, sans-serif';
-    ctx.fillText('عدد الدروس المكتملة: ' + d.dataset.done + ' من ' + d.dataset.total, W/2, 565);
-    ctx.fillText('التاريخ: ' + d.dataset.date, W/2, 610);
+    ctx.fillText('الدروس اللي خلّصها في المادة: ' + d.dataset.done + ' من ' + d.dataset.total, W/2, 548);
+    ctx.fillText('التقدم الكلي على المنصة: ' + d.dataset.alldone + ' من ' + d.dataset.alltotal + ' درس', W/2, 596);
+    ctx.fillText('التاريخ: ' + d.dataset.date, W/2, 646);
     ctx.strokeStyle='rgba(167,243,208,.5)'; ctx.lineWidth=1;
-    ctx.beginPath(); ctx.moveTo(W/2-180,690); ctx.lineTo(W/2+180,690); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(W/2-180,700); ctx.lineTo(W/2+180,700); ctx.stroke();
     ctx.fillStyle='#8fbfa9'; ctx.font='22px Cairo, sans-serif';
-    ctx.fillText('دراسة AI — منصة مذاكرة بالذكاء الاصطناعي', W/2, 735);
+    ctx.fillText('دراسة AI — منصة مذاكرة بالذكاء الاصطناعي', W/2, 748);
     var dl=document.getElementById('dl');
     if(dl) dl.href=cv.toDataURL('image/png');
   }
@@ -1131,10 +1142,11 @@ CERT_JS = """
 })();
 """
 
-def certificate_page(u, subject, done, total, pct):
-    today = date.today().isoformat()
+def certificate_page(u, subject, done, total, pct, done_all=0, total_all=0):
+    today = cairo_today().isoformat()
     data = ("<div id='certdata' data-name='" + esc(u.get("full_name") or u["username"]) + "' data-subject='" + esc(subject) +
             "' data-pct='" + str(pct) + "' data-done='" + str(done) + "' data-total='" + str(total) +
+            "' data-alldone='" + str(done_all) + "' data-alltotal='" + str(total_all) +
             "' data-date='" + today + "' style='display:none'></div>")
     body = ("<div class='hero'><h1>شهادة إنجاز 🏅</h1>"
             "<p class='muted'>اتولدت من تقدمك الحقيقي في المادة دي.</p></div>"
@@ -1510,7 +1522,7 @@ def home_page(u, done, total, pct, subs, mats, nextl, hw=None):
     nxt = "".join("<div class='row' style='padding:9px 2px'><span>%s</span><span class='chip todo'>%s</span></div>" % (esc(x["title"]), esc(x["name"])) for x in nextl) or "<p class='muted'>مفيش دروس متبقية 👏</p>"
     mat = "".join("<div class='row'><a href='/box/%d'>%s</a><span class='muted'>%s</span></div>" % (m["id"], esc(m["filename"]), esc(m["engine"])) for m in mats) or "<p class='muted'>لسه مرفعتش ملفات.</p>"
     hwrows = ""
-    today = date.today()
+    today = cairo_today()
     for r in (hw or []):
         try:
             d = date.fromisoformat(r["due_date"])
@@ -1773,7 +1785,7 @@ def chat_page(u, rows, mats):
     return base("اسأل", body, "chat")
 
 def homework_page(u, rows):
-    today = date.today()
+    today = cairo_today()
     items = ""
     for r in rows:
         cls, label = "", ""
