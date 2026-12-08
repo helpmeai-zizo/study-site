@@ -1064,6 +1064,23 @@ def save_account():
     return redirect("/profile?ok=1")
 
 
+@app.route("/profile/password", methods=["POST"])
+@login_required
+def save_password():
+    u = current_user()
+    cur = request.form.get("current") or ""
+    new = request.form.get("new") or ""
+    again = request.form.get("new2") or ""
+    if not check_pw(cur, u["pw"]):
+        return redirect("/profile?err=pwcur")
+    if len(new) < 6:
+        return redirect("/profile?err=pwshort")
+    if new != again:
+        return redirect("/profile?err=pwmatch")
+    sql("UPDATE users SET pw = ? WHERE id = ?", (hash_pw(new), u["id"]), write=True)
+    return redirect("/profile?ok=pw")
+
+
 @app.route("/profile/cert", methods=["POST"])
 @login_required
 def add_cert():
@@ -1896,9 +1913,24 @@ def profile_page(u, certs, done, total, nmats):
                  "<form method='post' action='/profile/cert/%d/delete' style='margin:0'><button class='btn ghost sm'>حذف</button></form></div>"
                  % (esc(c["title"]), esc(c["issuer"] or ""), esc(c["year"] or ""), c["id"]) for c in certs) or "<p class='muted'>مفيش سيرتيفيكيشنز لسه. ضيف أول واحد.</p>"
     emailrow = ("<div class='row'><span class='muted'>الإيميل</span><b>" + esc(u["email"]) + "</b></div>") if u.get("email") else ""
+    pwmsg = ""
+    if request.args.get("ok") == "pw":
+        pwmsg = "<p class='muted' style='color:#34d399;margin:10px 0 0'>كلمة السر اتغيرت ✓</p>"
+    elif request.args.get("err") == "pwcur":
+        pwmsg = "<p class='muted' style='color:#fca5a5;margin:10px 0 0'>كلمة السر الحالية غلط.</p>"
+    elif request.args.get("err") == "pwshort":
+        pwmsg = "<p class='muted' style='color:#fca5a5;margin:10px 0 0'>كلمة السر الجديدة لازم 6 حروف أو أرقام على الأقل.</p>"
+    elif request.args.get("err") == "pwmatch":
+        pwmsg = "<p class='muted' style='color:#fca5a5;margin:10px 0 0'>الجديدة واللي كتبتها تاني مش زي بعض.</p>"
     acctmsg = ""
-    if request.args.get("ok"):
+    if request.args.get("ok") and request.args.get("ok") != "pw":
         acctmsg = "<p class='muted' style='color:#34d399'>اتحفظ ✓</p>"
+    elif request.args.get("err") == "pwcur":
+        acctmsg = "<p class='muted' style='color:#fca5a5'>كلمة السر الحالية غلط.</p>"
+    elif request.args.get("err") == "pwshort":
+        acctmsg = "<p class='muted' style='color:#fca5a5'>كلمة السر الجديدة لازم 6 حروف أو أرقام على الأقل.</p>"
+    elif request.args.get("err") == "pwmatch":
+        acctmsg = "<p class='muted' style='color:#fca5a5'>الجديدة واللي كتبتها تاني مش زي بعض.</p>"
     elif request.args.get("err") == "user":
         acctmsg = "<p class='muted' style='color:#fca5a5'>اسم المستخدم لازم 3 حروف على الأقل، حروف إنجليزي أو أرقام أو _ . -</p>"
     elif request.args.get("err") in ("used",):
@@ -1923,6 +1955,19 @@ def profile_page(u, certs, done, total, nmats):
   </form>
   {acctmsg}
   <div class='row'><span class='muted'>تاريخ الانضمام</span><b>{esc((u['created_at'] or '')[:10])}</b></div>
+</div>
+<div class='card'><h3>كلمة السر</h3>
+  <p class='muted' style='margin:0 0 10px'>غيّرها لأي حاجة تحبها. لازم تكتب الحالية الأول.</p>
+  <form method='post' action='/profile/password'>
+    <label>كلمة السر الحالية</label>
+    <input name='current' type='password' required autocomplete='current-password'>
+    <label>كلمة السر الجديدة (6 حروف أو أرقام على الأقل)</label>
+    <input name='new' type='password' required minlength='6' autocomplete='new-password'>
+    <label>اكتب الجديدة تاني</label>
+    <input name='new2' type='password' required minlength='6' autocomplete='new-password'>
+    <button class='btn wide'>غيّر كلمة السر</button>
+  </form>
+  {pwmsg}
 </div>
 <div class='card'><h3>إحصائياتي</h3>
   <div class='grid'>
