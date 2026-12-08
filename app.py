@@ -1349,7 +1349,7 @@ def certificate_page(u, subject, done, total, pct, done_all=0, total_all=0):
             "<div class='card'><canvas id='cert' width='1200' height='850' "
             "style='width:100%;height:auto;border-radius:14px;display:block'></canvas>"
             + data +
-            "<p class='muted' style='text-align:center;margin:12px 0 0;line-height:1.7'>مادة " + esc(subject) + " · " + str(pct) + "% · " + str(done) + " من " + str(total) + (" دروس" if 3 <= total <= 10 else " درس")
+            "<p class='muted' style='text-align:center;margin:12px 0 0;line-height:1.7'>مادة " + esc(subject) + " · " + str(pct) + "% · " + str(done) + " من " + str(total) + (" دروس" if 3 <= total <= 10 else " درس") +
             " · التقدم الكلي " + str(done_all) + " من " + str(total_all) + "</p>"
             "<div style='height:12px'></div>"
             "<a id='dl' class='btn wide' download='study-ai-certificate.png'>⬇️ حمّل الشهادة كصورة PNG</a>"
