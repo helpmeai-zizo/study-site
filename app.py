@@ -517,13 +517,16 @@ def excerpt_for(title, text, limit=800):
         top = max(b[0] for b in hits)
         seeds = [b[1] for b in hits if b[0] >= max(1, top - 1)][:3]
     else:
-        seeds = [0]
-    idxs = set()
-    for i in seeds:
-        for j in (i - 1, i, i + 1):
-            if 0 <= j < len(parts):
-                idxs.add(j)
-    picked = [parts[j] for j in sorted(idxs)][:6]
+        seeds = []
+    if seeds:
+        idxs = set()
+        for i in seeds:
+            for j in (i - 1, i, i + 1):
+                if 0 <= j < len(parts):
+                    idxs.add(j)
+        picked = [parts[j] for j in sorted(idxs)][:6]
+    else:
+        picked = parts[:5]
     out = " ".join(picked)
     return out[:limit]
 
