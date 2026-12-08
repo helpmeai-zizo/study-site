@@ -1349,7 +1349,7 @@ def certificate_page(u, subject, done, total, pct, done_all=0, total_all=0):
             "<div class='card'><canvas id='cert' width='1200' height='850' "
             "style='width:100%;height:auto;border-radius:14px;display:block'></canvas>"
             + data +
-            "<p class='muted' style='text-align:center;margin:12px 0 0;line-height:1.7'>مادة " + esc(subject) + " · " + str(pct) + "% · " + str(done) + " من " + str(total) + " دروس"
+            "<p class='muted' style='text-align:center;margin:12px 0 0;line-height:1.7'>مادة " + esc(subject) + " · " + str(pct) + "% · " + str(done) + " من " + str(total) + (" دروس" if 3 <= total <= 10 else " درس")
             " · التقدم الكلي " + str(done_all) + " من " + str(total_all) + "</p>"
             "<div style='height:12px'></div>"
             "<a id='dl' class='btn wide' download='study-ai-certificate.png'>⬇️ حمّل الشهادة كصورة PNG</a>"
@@ -1925,7 +1925,12 @@ def box_page(u, mats, err):
 {e}
 <div class='card'><h3>ارفع ملف</h3>
 <form method='post' action='/box/upload' enctype='multipart/form-data' onsubmit='return uploadWithProgress(event)'>
-  <input id='fileInput' type='file' name='file' accept='.pdf,.docx,.xlsx,.xlsm,.txt' required>
+  <label class='btn wide' style='margin-bottom:8px'>📄 اختار ملف من الموبايل
+    <input id='fileInput' type='file' name='file' accept='.pdf,.docx,.xlsx,.xlsm,.txt' required
+      style='position:absolute;width:1px;height:1px;opacity:0;left:-9999px'
+      onchange="var n=document.getElementById('fileName');n.textContent=(this.files&&this.files[0])?('الملف: '+this.files[0].name):'';">
+  </label>
+  <p class='muted' id='fileName' style='margin:0 0 8px;word-break:break-all'></p>
   <p class='muted'>PDF · Word · Excel · TXT — أقصى حجم 50 ميجا · هيوريك نسبة الرفع وهوا بيعمل إيه خطوة بخطوة</p>
   <button class='btn wide'>⚡ اعمل مذاكرة من الملف</button>
 </form></div>
