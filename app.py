@@ -12,6 +12,16 @@ def ar_date(d):
     return str(d.day) + " " + AR_MONTHS[d.month - 1] + " " + str(d.year)
 
 
+def ar_lessons(n):
+    if n == 1:
+        return "درس واحد"
+    if n == 2:
+        return "درسين"
+    if 3 <= n <= 10:
+        return str(n) + " دروس"
+    return str(n) + " درس"
+
+
 def ar_days(n):
     """Arabic day count that reads naturally: يوم / يومين / 3 أيام / 12 يوم."""
     if n == 1:
@@ -1782,7 +1792,7 @@ def subject_page(u, s, ls):
     about = (s.get("summary") or "").strip()
     if not about:
         if ls:
-            about = "المادة دي فيها " + str(total) + " درس: " + "، ".join(x["title"] for x in ls[:3]) + ("..." if total > 3 else "")
+            about = "المادة دي فيها " + ar_lessons(total) + ": " + "، ".join(x["title"] for x in ls[:3]) + ("..." if total > 3 else "")
         else:
             about = "المادة دي لسه مفيهاش دروس. ارفع ملف أو ضيف درس."
     rows = "".join(
