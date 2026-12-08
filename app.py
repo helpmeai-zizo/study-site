@@ -118,21 +118,25 @@ def statements(pk):
 
 SCHEMA = statements(PK)
 
-def add_cols():
+def _cols(tbl):
     try:
         if PG:
             rows = sql("SELECT column_name FROM information_schema.columns "
-                       "WHERE table_schema = 'study' AND table_name = 'materials'")
-            have = set(r["column_name"] for r in rows)
-        else:
-            have = set(r["name"] for r in sql("PRAGMA table_info(materials)"))
+                       "WHERE table_schema = 'study' AND table_name = ?", (tbl,))
+            return set(r["column_name"] for r in rows)
+        return set(r["name"] for r in sql("PRAGMA table_info(" + tbl + ")"))
     except Exception as e:
-        print("column check failed:", e)
-        have = set()
+        print("column check failed:", tbl, e)
+        return set()
+
+
+def add_cols():
     for tbl, col, typ in [("materials", "added_subject", "TEXT"), ("materials", "added_lessons", "TEXT"),
                           ("materials", "status", "TEXT"), ("materials", "note", "TEXT"),
-                          ("materials", "extra", "TEXT"), ("users", "full_name", "TEXT")]:
-        if col in have:
+                          ("materials", "extra", "TEXT"), ("materials", "text", "TEXT"),
+                          ("users", "full_name", "TEXT"), ("subjects", "summary", "TEXT"),
+                          ("lessons", "body", "TEXT"), ("lessons", "origin", "TEXT")]:
+        if col in _cols(tbl):
             continue
         try:
             sql("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, col, typ), write=True)
@@ -456,7 +460,8 @@ def topics_from(text, filename, subjects):
         "المواد الموجودة عند الطالب: " + ("، ".join(names) if names else "(مفيش)") + "\n"
         "لو الملف تابع لواحدة من المواد دي اكتب اسمها بالظبط زي ما هو، لو مش تابع لأي واحدة اكتب اسم مادة مناسب جديد.\n"
         "اكتب من 4 لـ 8 دروس بأسماء قصيرة (من 3 لـ 7 كلمات) بالعربي، مستمدة من محتوى الملف نفسه.\n"
-        'رجّع JSON فقط: {"subject": "اسم المادة", "lessons": ["درس 1", "درس 2"]}\n\n'
+        'وكمان اكتب "about": سطر أو اتنين بالعربي يوضح المادة دي بتغطي إيه، من محتوى الملف.\n'
+        'رجّع JSON فقط: {"subject": "اسم المادة", "about": "...", "lessons": ["درس 1", "درس 2"]}\n\n'
         "اسم الملف: " + filename + "\nالمحتوى:\n" + clean(text)[:9000]
     )
     data = parse_json(ai_chat([{"role": "user", "content": prompt}], json_mode=True, max_tokens=700, temperature=0.2))
@@ -466,27 +471,83 @@ def topics_from(text, filename, subjects):
     lessons = [str(x).strip()[:90] for x in (data.get("lessons") or []) if str(x).strip()][:8]
     if not subj or not lessons:
         return None
-    return {"subject": subj, "lessons": lessons}
+    return {"subject": subj, "lessons": lessons, "about": str(data.get("about") or "").strip()[:400]}
 
-def apply_topics(uid, subject_name, lesson_titles):
+AR_FOLD = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي", "ة": "ه", "ؤ": "و", "ئ": "ي", "ـ": ""})
+
+
+def norm_ar(x):
+    x = (x or "").translate(AR_FOLD).lower()
+    x = re.sub(r"[\u064B-\u0652]", "", x)
+    words = []
+    for w in re.split(r"[^\w\u0600-\u06FF]+", x):
+        if not w:
+            continue
+        if w.startswith("ال") and len(w) > 3:
+            w = w[2:]
+        words.append(w)
+    return " ".join(words)
+
+
+def excerpt_for(title, text, limit=800):
+    """Pull the part of the file that talks about this lesson, so the lesson shows the file's own words."""
+    if not text:
+        return ""
+    parts = [p.strip() for p in re.split(r"(?<=[.!؟:؛])\s+|\n+", text) if len(p.strip()) > 30]
+    if not parts:
+        return text.strip()[:limit]
+    keys = [w for w in norm_ar(title).split() if len(w) >= 3]
+    scored = []
+    for i, p in enumerate(parts):
+        np = norm_ar(p)
+        sc = sum(1 for k in keys if k in np)
+        scored.append((sc, i, p))
+    best = sorted(scored, key=lambda x: (-x[0], x[1]))[:4]
+    picked = sorted([b for b in best if b[0] > 0] or scored[:2], key=lambda x: x[1])[:4]
+    out = " ".join(b[2] for b in picked)
+    return out[:limit]
+
+
+def apply_topics(uid, subject_name, lesson_titles, text="", about=""):
     subs = sql("SELECT * FROM subjects WHERE user_id = ?", (uid,))
+    nname = norm_ar(subject_name)
     target = None
     for x in subs:
-        if x["name"].strip().lower() == subject_name.strip().lower():
+        nx = norm_ar(x["name"])
+        if nx == nname or (len(nx) >= 4 and (nx in nname or nname in nx)):
             target = x
             break
     if target is None:
-        sql("INSERT INTO subjects (user_id, name, created_at) VALUES (?,?,?)", (uid, subject_name, now()), write=True)
+        sql("INSERT INTO subjects (user_id, name, created_at, summary) VALUES (?,?,?,?)",
+            (uid, subject_name, now(), (about or "")[:400]), write=True)
         target = sql("SELECT * FROM subjects WHERE user_id = ? ORDER BY id DESC", (uid,), one=True)
-    existing = [x["title"].strip().lower() for x in sql("SELECT title FROM lessons WHERE user_id = ?", (uid,))]
+    elif about and not (target.get("summary") or ""):
+        sql("UPDATE subjects SET summary = ? WHERE id = ?", (about[:400], target["id"]), write=True)
+    existing = [norm_ar(x["title"]) for x in sql("SELECT title FROM lessons WHERE user_id = ?", (uid,))]
     added = []
     for t in lesson_titles:
-        if t.strip().lower() in existing:
+        if norm_ar(t) in existing:
             continue
-        sql("INSERT INTO lessons (user_id, subject_id, title, status, updated_at) VALUES (?,?,?,?,?)",
-            (uid, target["id"], t, "todo", now()), write=True)
+        body = excerpt_for(t, text)
+        sql("INSERT INTO lessons (user_id, subject_id, title, status, updated_at, body, origin) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (uid, target["id"], t, "todo", now(), body, "file" if body else ""), write=True)
+        existing.append(norm_ar(t))
         added.append(t)
     return target["name"], added
+
+def lesson_body_ai(title, subject, summary=""):
+    prompt = (
+        "أنت مدرّس مصري. اكتب شرح مبسط لدرس «" + title + "» في مادة «" + subject + "» لطالب في تانية إعدادي.\n"
+        + (("المادة بتغطي: " + summary + "\n") if summary else "")
+        + "الشرح من 4 لـ 6 سطر، بأسلوب سهل وبمثال واحد لو ينفع. من معرفتك العامة، مش من ملف الطالب.\n"
+        'رجّع JSON فقط: {"body": "الشرح هنا"}'
+    )
+    data = parse_json(ai_chat([{"role": "user", "content": prompt}], json_mode=True, max_tokens=700, temperature=0.5))
+    if data and data.get("body"):
+        return str(data["body"]).strip()[:2000]
+    return ""
+
 
 # ---------------- study mode AI ----------------
 def ask_question(lesson, subject, context=""):
@@ -650,6 +711,36 @@ def study():
     done, total = progress(u["id"])
     return study_page(u, data, done, total)
 
+@app.route("/subject/<int:sid>")
+@login_required
+def subject(sid):
+    u = current_user()
+    s = sql("SELECT * FROM subjects WHERE id = ? AND user_id = ?", (sid, u["id"]), one=True)
+    if not s:
+        abort(404)
+    ls = sql("SELECT * FROM lessons WHERE subject_id = ? ORDER BY id", (sid,))
+    return subject_page(u, s, ls)
+
+
+@app.route("/lesson/<int:lid>")
+@login_required
+def lesson(lid):
+    u = current_user()
+    l = sql("SELECT * FROM lessons WHERE id = ? AND user_id = ?", (lid, u["id"]), one=True)
+    if not l:
+        abort(404)
+    s = sql("SELECT * FROM subjects WHERE id = ?", (l["subject_id"],), one=True) or {}
+    alls = sql("SELECT id, title, status FROM lessons WHERE subject_id = ? ORDER BY id", (l["subject_id"],))
+    pos = next((i for i, x in enumerate(alls) if x["id"] == lid), 0)
+    body, origin = (l.get("body") or ""), (l.get("origin") or "")
+    if not body:
+        body = lesson_body_ai(l["title"], s.get("name", ""), s.get("summary") or "")
+        if body:
+            origin = "ai"
+            sql("UPDATE lessons SET body = ?, origin = ? WHERE id = ?", (body, origin, lid), write=True)
+    return lesson_page(u, l, s, body, origin, alls, pos)
+
+
 @app.route("/study/subject", methods=["POST"])
 @login_required
 def add_subject():
@@ -723,13 +814,14 @@ def process_material(uid, mid, path, filename):
                 subs = sql("SELECT name FROM subjects WHERE user_id = ?", (uid,))
                 topics = topics_from(text, filename, subs)
                 if topics:
-                    nm, added = apply_topics(uid, topics["subject"], topics["lessons"])
+                    nm, added = apply_topics(uid, topics["subject"], topics["lessons"], text=text,
+                                             about=topics.get("about", ""))
                     added_subject, added_lessons = nm, json.dumps(added, ensure_ascii=False)
             except Exception as e:
                 print("topics failed:", e)
-            sql("UPDATE materials SET pages = ?, summary = ?, cards = ?, quiz = ?, engine = ?, "
+            sql("UPDATE materials SET text = ?, pages = ?, summary = ?, cards = ?, quiz = ?, engine = ?, "
                 "added_subject = ?, added_lessons = ?, note = ?, extra = ?, status = 'ready' WHERE id = ?",
-                (pages, data.get("summary", ""), json.dumps(data.get("cards", []), ensure_ascii=False),
+                (text[:20000], pages, data.get("summary", ""), json.dumps(data.get("cards", []), ensure_ascii=False),
                  json.dumps(data.get("quiz", []), ensure_ascii=False), engine, added_subject, added_lessons, note,
                  json.dumps(data.get("extra", []), ensure_ascii=False), mid), write=True)
         except Exception as e:
@@ -1345,6 +1437,16 @@ label{font-size:13.5px;color:var(--dim);font-weight:600;display:block;margin-top
 .hwrow:last-child{border-bottom:0;padding-bottom:2px}
 .hwrow .hwtitle{line-height:1.6}
 .hwrow .hwmeta{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:9px}
+.tbl{width:100%;border-collapse:collapse;margin-top:4px}
+.tbl th{text-align:right;font-size:12px;color:var(--dim-2);font-weight:700;padding:8px 4px;border-bottom:1px solid var(--line)}
+.tbl td{padding:11px 4px;border-bottom:1px solid var(--line);font-size:14px;vertical-align:middle}
+.tbl tr:last-child td{border-bottom:0}
+.tbl .num{width:30px;color:var(--dim-2);font-variant-numeric:tabular-nums}
+.tbl a{font-weight:700;color:var(--text);text-decoration:none}
+.tbl .st{font-size:12px;white-space:nowrap;border-radius:99px;padding:4px 9px;border:1px solid var(--line);color:var(--mint)}
+.tbl .st.done{border-color:rgba(62,224,166,.5);color:#bdf7e2;background:rgba(62,224,166,.12)}
+.lessonbody{line-height:2;font-size:15px}
+.lessonbody p{margin:0 0 12px}
 .row a{font-weight:700}
 .err{background:rgba(248,113,113,.10);border:1px solid rgba(248,113,113,.4);color:#fecaca;
   padding:13px 16px;border-radius:14px;margin:12px 0;font-size:14.5px}
@@ -1637,14 +1739,16 @@ def study_page(u, data, done, total):
         s = d["s"]
         ls = "".join(
             "<div class='row'><span style='{'text-decoration:line-through;opacity:.6' if l['status']=='done' else ''}'>"
-            + esc(l["title"]) + "</span><span style='display:flex;gap:6px'>"
+            + "<a href='/lesson/" + str(l["id"]) + "' style='color:inherit'>" + esc(l["title"]) + "</a>"
+            "</span><span style='display:flex;gap:6px'>"
             "<form method='post' action='/study/lesson/%d/toggle' style='margin:0'><input type='hidden' name='back' value='/study'>"
             "<button class='btn sm %s'>%s</button></form>"
             "<form method='post' action='/study/lesson/%d/delete' style='margin:0'>"
             "<button class='btn ghost sm'>حذف</button></form></span></div>"
             % (l["id"], "ghost" if l["status"] == "done" else "", "رجعها" if l["status"] == "done" else "خلصتها", l["id"])
             for l in d["lessons"]) or "<p class='muted'>مفيش دروس في المادة دي، ضيف درس.</p>"
-        blocks += ("<div class='card'><div class='row'><h3 style='margin:0'>" + esc(s["name"]) + "</h3>"
+        blocks += ("<div class='card'><div class='row'><h3 style='margin:0'>"
+                   "<a href='/subject/" + str(s["id"]) + "' style='color:inherit;text-decoration:none'>" + esc(s["name"]) + " ›</a></h3>"
                    "<span class='chip ok'>" + str(d["done"]) + "/" + str(d["total"]) + "</span></div>"
                    "<div class='bar'><i style='width:" + str(d["pct"]) + "%'></i></div>" + ls +
                    "<form method='post' action='/study/lesson' style='margin-top:10px'>"
@@ -1652,7 +1756,8 @@ def study_page(u, data, done, total):
                    "<input name='title' placeholder='اسم درس جديد' required>"
                    "<button class='btn sm'>+ ضيف درس</button></form>"
                    "<div style='display:flex;gap:8px;margin-top:6px'>"
-                   "<a class='btn sm' href='/certificate/" + str(s["id"]) + "'>🏅 شهادة</a>"
+                   "<a class='btn sm' href='/subject/" + str(s["id"]) + "'>افتح المادة</a>"
+                   "<a class='btn ghost sm' href='/certificate/" + str(s["id"]) + "'>🏅 شهادة</a>"
                    "<form method='post' action='/study/subject/" + str(s["id"]) + "/delete' style='margin:0'>"
                    "<button class='btn ghost sm'>حذف المادة</button></form></div></div>")
     body = f"""
@@ -1669,6 +1774,85 @@ def study_page(u, data, done, total):
 <button class='btn sm'>+ ضيف مادة</button></form></div>
 """
     return base("المذاكرة", body, "study")
+
+def subject_page(u, s, ls):
+    done = sum(1 for l in ls if l["status"] == "done")
+    total = len(ls)
+    pct = int(done * 100 / total) if total else 0
+    about = (s.get("summary") or "").strip()
+    if not about:
+        if ls:
+            about = "المادة دي فيها " + str(total) + " درس: " + "، ".join(x["title"] for x in ls[:3]) + ("..." if total > 3 else "")
+        else:
+            about = "المادة دي لسه مفيهاش دروس. ارفع ملف أو ضيف درس."
+    rows = "".join(
+        "<tr><td class='num'>" + str(i + 1) + "</td>"
+        "<td><a href='/lesson/" + str(l["id"]) + "'>" + esc(l["title"]) + "</a></td>"
+        "<td style='text-align:left'><span class='st" + (" done" if l["status"] == "done" else "") + "'>"
+        + ("خلصته" if l["status"] == "done" else "لسه") + "</span></td></tr>"
+        for i, l in enumerate(ls)) or ""
+    table = ("<table class='tbl'><thead><tr><th class='num'>#</th><th>الدرس</th><th style='text-align:left'>الحالة</th></tr></thead>"
+             "<tbody>" + rows + "</tbody></table>") if rows else "<p class='muted'>مفيش دروس في المادة دي لسه.</p>"
+    body = f"""
+<div class='hero'><h1>{esc(s['name'])}</h1>
+<p class='muted'>{esc(about)}</p></div>
+<div class='card'>
+  <div class='row'><span class='muted'>التقدم</span><b style='color:#6ee7b7'>{done}/{total} · {pct}%</b></div>
+  <div class='bar'><i style='width:{pct}%'></i></div>
+  <div style='height:6px'></div>
+  {table}
+</div>
+<div class='card'><h3>ضيف درس</h3>
+<form method='post' action='/study/lesson'>
+  <input type='hidden' name='subject_id' value='{s['id']}'>
+  <input name='title' placeholder='اسم درس جديد' required>
+  <button class='btn sm'>+ ضيف درس</button></form>
+  <div style='display:flex;gap:8px;margin-top:10px;flex-wrap:wrap'>
+    <a class='btn ghost sm' href='/certificate/{s['id']}'>🏅 شهادة المادة</a>
+    <a class='btn ghost sm' href='/study'>↩ كل المواد</a>
+  </div>
+</div>
+"""
+    return base(esc(s["name"]), body, "study")
+
+
+def lesson_page(u, l, s, body, origin, alls, pos):
+    total = len(alls)
+    if body:
+        label = ("<span class='chip ok'>📄 من الملف</span>" if origin == "file"
+                 else "<span class='chip todo'>💡 شرح مبسط</span>")
+        note = ("" if origin == "file" else
+                "<p class='muted' style='margin:0 0 10px'>الشرح ده من معرفة عامة، مش من ملف الطالب.</p>")
+        paras = "".join("<p>" + esc(x) + "</p>" for x in re.split(r"\n+", body.strip()) if x.strip())
+        content = ("<div class='card'>" + label + note + "<div class='lessonbody' style='margin-top:10px'>" + paras + "</div></div>")
+    else:
+        content = ("<div class='card'><p class='muted'>الشرح مش متاح دلوقتي. تقدر تذاكر الدرس ده في وضع المذاكرة.</p></div>")
+    done = l["status"] == "done"
+    prevl = alls[pos - 1] if pos > 0 else None
+    nextl = alls[pos + 1] if pos + 1 < total else None
+    nav = ""
+    if prevl:
+        nav += "<a class='btn ghost sm' href='/lesson/" + str(prevl["id"]) + "'>‹ الدرس اللي قبله</a>"
+    if nextl:
+        nav += "<a class='btn ghost sm' href='/lesson/" + str(nextl["id"]) + "'>الدرس اللي بعده ›</a>"
+    bodyhtml = f"""
+<div class='hero'><h1>{esc(l['title'])}</h1>
+<p class='muted'><a href='/subject/{s.get('id','')}' style='color:#6ee7b7;text-decoration:none'>{esc(s.get('name',''))}</a>
+ · درس {pos + 1} من {total}</p></div>
+{content}
+<div class='card'>
+  <form method='post' action='/study/lesson/{l['id']}/toggle' style='margin:0 0 8px'>
+    <input type='hidden' name='back' value='/lesson/{l['id']}'>
+    <button class='btn wide {"ghost" if done else ""}'>{'رجع الدرس لسه' if done else 'خلصت الدرس ده ✓'}</button></form>
+  <form method='post' action='/study-mode/start' style='margin:0'>
+    <input type='hidden' name='lesson_id' value='{l['id']}'>
+    <button class='btn wide'>🧠 ذاكر الدرس ده (أسئلة)</button></form>
+  <div style='display:flex;gap:8px;margin-top:10px;flex-wrap:wrap'>{nav}
+    <a class='btn ghost sm' href='/subject/{s.get('id','')}'>↩ كل دروس المادة</a></div>
+</div>
+"""
+    return base(esc(l["title"]), bodyhtml, "study")
+
 
 def box_page(u, mats, err):
     msgs = {"big": "الملف أكبر من 50 ميجا. أقصى حجم مسموح على الاستضافة 50 ميجا.",
