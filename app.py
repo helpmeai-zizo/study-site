@@ -512,10 +512,40 @@ def excerpt_for(title, text, limit=800):
         np = norm_ar(p)
         sc = sum(1 for k in keys if k in np)
         scored.append((sc, i, p))
-    best = sorted(scored, key=lambda x: (-x[0], x[1]))[:4]
-    picked = sorted([b for b in best if b[0] > 0] or scored[:2], key=lambda x: x[1])[:4]
-    out = " ".join(b[2] for b in picked)
+    hits = [b for b in scored if b[0] > 0]
+    if hits:
+        top = max(b[0] for b in hits)
+        seeds = [b[1] for b in hits if b[0] >= max(1, top - 1)][:3]
+    else:
+        seeds = [0]
+    idxs = set()
+    for i in seeds:
+        for j in (i - 1, i, i + 1):
+            if 0 <= j < len(parts):
+                idxs.add(j)
+    picked = [parts[j] for j in sorted(idxs)][:6]
+    out = " ".join(picked)
     return out[:limit]
+
+
+def best_source_text(uid, title):
+    """Find the stored file text that talks about this lesson, so the lesson can show the file's own words."""
+    keys = [w for w in norm_ar(title).split() if len(w) >= 3]
+    if not keys:
+        return ""
+    try:
+        rows = sql("SELECT text FROM materials WHERE user_id = ? AND text IS NOT NULL AND text <> '' "
+                   "ORDER BY id DESC LIMIT 8", (uid,))
+    except Exception:
+        return ""
+    best, score = "", 0
+    for r in rows:
+        tx = r.get("text") or ""
+        nt = norm_ar(tx)
+        sc = sum(1 for k in keys if k in nt)
+        if sc > score:
+            best, score = tx, sc
+    return best if score else ""
 
 
 def apply_topics(uid, subject_name, lesson_titles, text="", about=""):
@@ -743,6 +773,13 @@ def lesson(lid):
     alls = sql("SELECT id, title, status FROM lessons WHERE subject_id = ? ORDER BY id", (l["subject_id"],))
     pos = next((i for i, x in enumerate(alls) if x["id"] == lid), 0)
     body, origin = (l.get("body") or ""), (l.get("origin") or "")
+    if len(body) < 250:
+        src = best_source_text(u["id"], l["title"])
+        if src:
+            better = excerpt_for(l["title"], src, 900)
+            if len(better) > len(body):
+                body, origin = better, "file"
+                sql("UPDATE lessons SET body = ?, origin = ? WHERE id = ?", (body, origin, lid), write=True)
     if not body:
         body = lesson_body_ai(l["title"], s.get("name", ""), s.get("summary") or "")
         if body:
