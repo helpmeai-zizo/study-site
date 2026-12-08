@@ -1926,7 +1926,7 @@ def box_page(u, mats, err):
 <div class='card'><h3>ارفع ملف</h3>
 <form method='post' action='/box/upload' enctype='multipart/form-data' onsubmit='return uploadWithProgress(event)'>
   <label class='btn wide' style='margin-bottom:8px'>📄 اختار ملف من الموبايل
-    <input id='fileInput' type='file' name='file' accept='.pdf,.docx,.xlsx,.xlsm,.txt' required
+    <input id='fileInput' type='file' name='file' accept='.pdf,.docx,.xlsx,.xlsm,.txt'
       style='position:absolute;width:1px;height:1px;opacity:0;left:-9999px'
       onchange="var n=document.getElementById('fileName');n.textContent=(this.files&&this.files[0])?('الملف: '+this.files[0].name):'';">
   </label>
